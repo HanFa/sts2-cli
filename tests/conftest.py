@@ -16,14 +16,17 @@ PROJECT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 class Game:
     """Wraps the headless C# process for testing."""
 
-    def __init__(self):
+    def __init__(self, extra_env=None):
         env = os.environ.copy()
+        env.update(extra_env or {})
         # Match the interactive launcher's default: resolve dependencies from lib,
         # never silently borrow missing assemblies from the Steam installation.
         env["STS2_GAME_DIR"] = os.path.join(os.path.dirname(os.path.dirname(PROJECT)), "..", "lib")
+        # The host logs to stderr all the time. Nothing here reads it, and an unread pipe
+        # fills up and blocks the host once a process plays more than a run or two.
         self.proc = subprocess.Popen(
             [DOTNET, "run", "--no-build", "--project", PROJECT],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, bufsize=1, env=env,
         )
         ready = self._read()

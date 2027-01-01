@@ -85,7 +85,7 @@ class Program
             try
             {
                 var cmd = JsonSerializer.Deserialize<JsonElement>(line);
-                result = HandleCommand(sim, cmd);
+                result = HandleCommand(ref sim, cmd);
             }
             catch (JsonException ex)
             {
@@ -108,12 +108,13 @@ class Program
         }
     }
 
-    static Dictionary<string, object?>? HandleCommand(RunSimulator sim, JsonElement cmd)
+    static Dictionary<string, object?>? HandleCommand(ref RunSimulator sim, JsonElement cmd)
     {
         var cmdType = cmd.GetProperty("cmd").GetString() ?? "";
         switch (cmdType)
         {
             case "start_run":
+                sim = sim.AbandonRun();
                 return sim.StartRun(
                     cmd.TryGetProperty("character", out var ch) ? ch.GetString() ?? "Ironclad" : "Ironclad",
                     cmd.TryGetProperty("ascension", out var asc) ? asc.GetInt32() : 0,
@@ -156,6 +157,7 @@ class Program
                 if (saveJson == null)
                     return new Dictionary<string, object?> { ["type"] = "error", ["message"] = "Provide 'path' or 'json' for load_save" };
                 var loadLang = cmd.TryGetProperty("lang", out var le) ? (le.GetString() ?? "en") : "en";
+                sim = sim.AbandonRun();
                 return sim.LoadSave(saveJson, loadLang);
             }
             case "get_map":

@@ -74,6 +74,9 @@ internal class InlineSynchronizationContext : SynchronizationContext
         d(state);
     }
 
+    /// <summary>Drop queued callbacks without running them (they belong to a run that is over).</summary>
+    public void Clear() => _queue.Clear();
+
     public void Pump()
     {
         // Drain any remaining queued callbacks
@@ -230,6 +233,11 @@ public class RunSimulator
     // Pending bundle selection (Scroll Boxes: pick 1 of N packs)
     private IReadOnlyList<IReadOnlyList<CardModel>>? _pendingBundles;
     private TaskCompletionSource<IEnumerable<CardModel>>? _pendingBundleTcs;
+    // Game code started off the main thread because it may park on a player prompt.
+    private readonly List<Task> _backgroundTasks = new();
+    // Handlers this run hooked onto the process-wide CombatManager; CleanUp unhooks them.
+    private Action<CombatState>? _onTurnStarted;
+    private Action<CombatRoom>? _onCombatEnded;
 
     public Dictionary<string, object?> StartRun(string character, int ascension = 0, string? seed = null, string lang = "en")
     {
@@ -270,8 +278,7 @@ public class RunSimulator
             Log("Run launched");
 
             // Register event handlers for combat turn transitions
-            CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
-            CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
+            HookCombatEvents();
 
             // Finalize starting relics
             RunManager.Instance.FinalizeStartingRelics().GetAwaiter().GetResult();
@@ -524,8 +531,7 @@ public class RunSimulator
             RunManager.Instance.SetUpSavedSingleplayer(_runState, save).GetAwaiter().GetResult();
             LocalContext.NetId = netService.NetId;
 
-            CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
-            CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
+            HookCombatEvents();
             RegisterCardSelector();
             LocPatches._bundleSimRef = this;
 
@@ -1250,7 +1256,7 @@ public class RunSimulator
             // pending selection appears so the caller can resolve it; the background task
             // continues once the selector's TCS is fed by select_cards.
             var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
-            var task = Task.Run(() => entry.OnTryPurchaseUnsynchronized(inv, false));
+            var task = Track(Task.Run(() => entry.OnTryPurchaseUnsynchronized(inv, false)));
             for (int i = 0; i < 100; i++)
             {
                 _syncCtx.Pump();
@@ -1315,7 +1321,7 @@ public class RunSimulator
         try
         {
             // Run on background thread so card selection can pause (same pattern as event options)
-            var task = Task.Run(() => removal.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false));
+            var task = Track(Task.Run(() => removal.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false)));
             for (int i = 0; i < 100; i++)
             {
                 _syncCtx.Pump();
@@ -1527,7 +1533,7 @@ public class RunSimulator
             try
             {
                 // Run on background thread so Smith card selection can pause
-                var task = Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex));
+                var task = Track(Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex)));
                 for (int i = 0; i < 100; i++)
                 {
                     _syncCtx.Pump();
@@ -1581,7 +1587,7 @@ public class RunSimulator
                 {
                     // DetectDecisionPoint waits for completion or the next external prompt.
                     // The task remains tracked across select_cards / rewards / bundles.
-                    _pendingEventOptionTask = Task.Run(() => options[optionIndex].Chosen());
+                    _pendingEventOptionTask = Track(Task.Run(() => options[optionIndex].Chosen()));
                 }
 
                 // Note: do NOT force-finish on `optCountAfter == optCountBefore`. Events can
@@ -3289,9 +3295,29 @@ public class RunSimulator
 
         public bool HasPending => _pendingTcs != null && !_pendingTcs.Task.IsCompleted;
 
+        private volatile bool _abandoned;
+
+        /// <summary>
+        /// The run this selector served is over. Its game code must not carry on inside a later run:
+        /// a pending GetSelectedCards task is never completed, and a thread blocked in
+        /// GetSelectedCardReward is released with an exception instead of an answer.
+        /// </summary>
+        public void Abandon()
+        {
+            _abandoned = true;
+            _rewardWait?.Set();
+        }
+
+        private void ThrowIfAbandoned()
+        {
+            if (_abandoned)
+                throw new OperationCanceledException("The run this prompt belonged to was abandoned.");
+        }
+
         public Task<IEnumerable<CardModel>> GetSelectedCards(
             IEnumerable<CardModel> options, int minSelect, int maxSelect)
         {
+            ThrowIfAbandoned();
             var optList = options.ToList();
             if (optList.Count == 0)
                 return Task.FromResult<IEnumerable<CardModel>>(Array.Empty<CardModel>());
@@ -3350,6 +3376,7 @@ public class RunSimulator
             IReadOnlyList<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult> options,
             IReadOnlyList<CardRewardAlternative> alternatives)
         {
+            ThrowIfAbandoned();
             if (options.Count == 0) return default;  // Skip
 
             // Store pending and block until main loop resolves
@@ -3359,6 +3386,7 @@ public class RunSimulator
 
             Console.Error.WriteLine($"[SIM] Card reward pending: {options.Count} cards (blocking)");
             _rewardWait.Wait(TimeSpan.FromSeconds(300)); // Wait up to 5 min
+            ThrowIfAbandoned();
 
             var choice = _rewardChoice;
             PendingRewardCards = null;
@@ -3866,10 +3894,35 @@ public class RunSimulator
         };
     }
 
+    /// <summary>
+    /// End the current run, if any, and return the simulator to use for the next one.
+    /// A process can play any number of runs, one after another. The next run gets a new
+    /// simulator so that none of this one's per-run state can leak into it. A simulator
+    /// that has no run yet is returned as it is, so whoever created it keeps a valid reference.
+    /// </summary>
+    public RunSimulator AbandonRun()
+    {
+        if (_runState == null) return this;
+        CleanUp();
+        return new RunSimulator();
+    }
+
+    /// <summary>End the current run, if any. Safe to call when no run is in progress.</summary>
     public void CleanUp()
     {
         try
         {
+            // Game code of this run may be parked on a player prompt, and must never resume inside
+            // a later run. A parked card selection is simply never answered. A thread blocked on a
+            // card reward is released with an exception and given a moment to unwind.
+            var rewardWasPending = _cardSelector.HasPendingReward;
+            _cardSelector.Abandon();
+            if (rewardWasPending)
+            {
+                try { Task.WaitAll(_backgroundTasks.Where(t => !t.IsCompleted).ToArray(), 2000); }
+                catch (AggregateException) { }  // the released tasks end with OperationCanceledException
+            }
+
             if (RunManager.Instance.IsInProgress)
                 RunManager.Instance.CleanUp(graceful: true);
             _runState = null;
@@ -3879,6 +3932,56 @@ public class RunSimulator
         {
             Log($"CleanUp exception: {ex.Message}");
         }
+        finally
+        {
+            // These outlive the run; drop what this run left on them.
+            UnhookCombatEvents();
+            _syncCtx.Clear();
+            if (ReferenceEquals(LocPatches._bundleSimRef, this)) LocPatches._bundleSimRef = null;
+            ForgetRecordedSaveCalls();
+        }
+    }
+
+    /// <summary>
+    /// In test mode the game saves through MockGodotFileIo, which records every call it receives,
+    /// arguments included: one full run save per room entered. Nothing here reads that record and
+    /// the game never trims it, so a process that plays run after run has to.
+    /// </summary>
+    private static void ForgetRecordedSaveCalls()
+    {
+        if (!_modelDbInitialized) return;  // no run ever started, so the save manager is not set up
+        try
+        {
+            SaveManager.Instance.CurrentRunSaveTask?.Wait(1000);  // do not clear under a save in flight
+            var store = typeof(SaveManager).GetField("_saveStore", NonPublic)?.GetValue(SaveManager.Instance);
+            (store as MegaCrit.Sts2.Core.Saves.Test.MockGodotFileIo)?.Calls.Clear();
+        }
+        catch (Exception ex)
+        {
+            Log($"ForgetRecordedSaveCalls exception: {ex.Message}");
+        }
+    }
+
+    private void HookCombatEvents()
+    {
+        _onTurnStarted = _ => _turnStarted.Set();
+        _onCombatEnded = _ => _combatEnded.Set();
+        CombatManager.Instance.TurnStarted += _onTurnStarted;
+        CombatManager.Instance.CombatEnded += _onCombatEnded;
+    }
+
+    private void UnhookCombatEvents()
+    {
+        if (_onTurnStarted != null) CombatManager.Instance.TurnStarted -= _onTurnStarted;
+        if (_onCombatEnded != null) CombatManager.Instance.CombatEnded -= _onCombatEnded;
+        _onTurnStarted = null;
+        _onCombatEnded = null;
+    }
+
+    private T Track<T>(T task) where T : Task
+    {
+        _backgroundTasks.Add(task);
+        return task;
     }
 
     #endregion
