@@ -51,6 +51,7 @@ public struct Variant
     public static Variant CreateFrom<T>(T value) => new(value);
 
     public T As<T>() => (T)_value!;
+    public string AsString() => _value?.ToString() ?? "";  // v0.115.0: ModHelper.RecordLogPath
     public object? Obj => _value;
 
     public static implicit operator Variant(bool v) => new(v);
@@ -81,8 +82,13 @@ public struct Callable
     public static Callable From(Action action) => new(action);
     public static Callable From<T>(Action<T> action) => new(action);
     public static Callable From<T1, T2>(Action<T1, T2> action) => new(action);
+    public static Callable From<T>(Func<T> func) => new(func);  // v0.115.0: GameAction.Cancel
 
-    public void Call(params Variant[] args) => (_delegate as Action)?.Invoke();
+    public void Call(params Variant[] args)
+    {
+        if (_delegate is Action action) action();
+        else if (_delegate != null && _delegate.Method.GetParameters().Length == 0) _delegate.DynamicInvoke();
+    }
     public void CallDeferred(params Variant[] args) => Call(args);
 }
 

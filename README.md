@@ -24,7 +24,7 @@ cd sts2-cli
 
 Or just run `python3 python/play.py` — it auto-detects and sets up on first run.
 
-Tested with **v0.111.0 (Steam public-beta, build 24724944)**. After updating the
+Tested with **v0.115.0 (Steam public-beta, build 27301894)**. After updating the
 installed game in Steam, rerun `./setup.sh` to refresh the engine DLLs, patches,
 and official English/Chinese localization, then rebuild. Other game versions
 may require adapter changes.
@@ -78,6 +78,11 @@ dotnet run --project src/Sts2Headless/Sts2Headless.csproj
 ```
 
 Each command returns a JSON decision point (`map_select` / `combat_play` / `card_reward` / `rest_site` / `event_choice` / `shop` / `game_over`). All names are in English.
+
+`start_run` (and `load_save`) can be sent again at any time: the current run is
+abandoned and the new one starts in the same process. Only the first run pays the
+engine's start-up cost (roughly 0.8 s, against roughly 0.06 s for each later run),
+and a run started this way plays exactly as it would in a fresh process.
 
 If a combat turn stalls beyond the adapter's bounded wait, the response has
 `type: "error"` and `error_code: "combat_turn_timeout"`, with the current player HP,
@@ -146,7 +151,7 @@ cd sts2-cli
 
 或者直接运行 `python3 python/play.py`，首次会自动完成 setup。
 
-已验证 **v0.111.0（Steam public-beta，构建 24724944）**。通过 Steam 更新游戏后，
+已验证 **v0.115.0（Steam public-beta，构建 27301894）**。通过 Steam 更新游戏后，
 请重新运行 `./setup.sh`，同步游戏 DLL、补丁和官方中英文文本并重新编译。
 其他游戏版本可能需要修改适配代码。
 
@@ -209,6 +214,10 @@ dotnet run --project src/Sts2Headless/Sts2Headless.csproj
 ```
 
 每个命令返回一个 JSON decision point（`map_select` / `combat_play` / `card_reward` / `rest_site` / `event_choice` / `shop` / `game_over`），所有名称为英文。
+
+`start_run`（以及 `load_save`）可以随时再发一次：当前这一局会被丢弃，新的一局在同一个进程里开始。
+只有第一局需要付出引擎初始化的开销（约 0.8 秒，之后每次开局约 0.06 秒），
+而且这样开出来的一局，和在全新进程里用同一个种子打完全一样。
 
 战斗回合结算超时时，接口返回 `type: "error"`、
 `error_code: "combat_turn_timeout"`，并保留当前血量、回合数和阶段。

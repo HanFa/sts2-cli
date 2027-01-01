@@ -74,6 +74,9 @@ internal class InlineSynchronizationContext : SynchronizationContext
         d(state);
     }
 
+    /// <summary>Drop queued callbacks without running them (they belong to a run that is over).</summary>
+    public void Clear() => _queue.Clear();
+
     public void Pump()
     {
         // Drain any remaining queued callbacks
@@ -230,6 +233,11 @@ public class RunSimulator
     // Pending bundle selection (Scroll Boxes: pick 1 of N packs)
     private IReadOnlyList<IReadOnlyList<CardModel>>? _pendingBundles;
     private TaskCompletionSource<IEnumerable<CardModel>>? _pendingBundleTcs;
+    // Game code started off the main thread because it may park on a player prompt.
+    private readonly List<Task> _backgroundTasks = new();
+    // Handlers this run hooked onto the process-wide CombatManager; CleanUp unhooks them.
+    private Action<CombatState>? _onTurnStarted;
+    private Action<CombatRoom>? _onCombatEnded;
 
     public Dictionary<string, object?> StartRun(string character, int ascension = 0, string? seed = null, string lang = "en")
     {
@@ -270,8 +278,7 @@ public class RunSimulator
             Log("Run launched");
 
             // Register event handlers for combat turn transitions
-            CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
-            CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
+            HookCombatEvents();
 
             // Finalize starting relics
             RunManager.Instance.FinalizeStartingRelics().GetAwaiter().GetResult();
@@ -282,7 +289,7 @@ public class RunSimulator
             Log("Entered Act 0");
 
             // Register card selector for cards that need player choice
-            CardSelectCmd.UseSelector(_cardSelector);
+            RegisterCardSelector();
             LocPatches._bundleSimRef = this;
 
             // Now we should be at the map — detect decision point
@@ -524,9 +531,8 @@ public class RunSimulator
             RunManager.Instance.SetUpSavedSingleplayer(_runState, save).GetAwaiter().GetResult();
             LocalContext.NetId = netService.NetId;
 
-            CombatManager.Instance.TurnStarted += _ => _turnStarted.Set();
-            CombatManager.Instance.CombatEnded += _ => _combatEnded.Set();
-            CardSelectCmd.UseSelector(_cardSelector);
+            HookCombatEvents();
+            RegisterCardSelector();
             LocPatches._bundleSimRef = this;
 
             var savedRoom = _runState.CurrentRoom;
@@ -1027,9 +1033,14 @@ public class RunSimulator
         RunManager.Instance.ActionQueueSet.EnqueueWithoutSynchronizing(playAction);
         WaitForActionExecutor();
 
-        // Check if card play had no effect (hand unchanged, same card still at same index)
+        // Check if card play had no effect. The action's own state is the reliable signal:
+        // "same card still at the same hand index" alone misfires for cards that return to
+        // hand after a successful play (Particle Wall).
         var handAfter = pcs.Hand.Cards;
-        if (handAfter.Count == handCountBefore && cardIndex < handAfter.Count && handAfter[cardIndex] == card)
+        var playState = playAction.State;
+        var cardStillInPlace = handAfter.Count == handCountBefore && cardIndex < handAfter.Count && handAfter[cardIndex] == card;
+        if (playState == MegaCrit.Sts2.Core.Entities.Actions.GameActionState.Canceled
+            || (cardStillInPlace && playState != MegaCrit.Sts2.Core.Entities.Actions.GameActionState.Finished))
         {
             return Error($"Card could not be played (still in hand after action): {card.GetType().Name} [{card.Id}]");
         }
@@ -1185,6 +1196,16 @@ public class RunSimulator
         return DetectDecisionPoint();
     }
 
+    // v0.115.0: CardSelectCmd.UseSelector is gone. Card selections for the local player now read
+    // CardSelectorStack.LocalSelector; card rewards read CardSelectorStack.GetSelector(player).
+    private void RegisterCardSelector()
+    {
+        var stack = RunManager.Instance.CardSelectorStack;
+        if (stack.LocalSelector == null) stack.UseLocalSelector(_cardSelector);
+        var player = _runState!.Players[0];
+        if (stack.GetSelector(player) == null) stack.UseSelector(player, _cardSelector);
+    }
+
     private Dictionary<string, object?> DoBuyCard(Player player, Dictionary<string, object?>? args)
     {
         if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
@@ -1193,8 +1214,8 @@ public class RunSimulator
             return Error("buy_card requires 'card_index'");
 
         var idx = Convert.ToInt32(args["card_index"]);
-        var allEntries = merchantRoom.GetLocalInventory().CharacterCardEntries
-            .Concat(merchantRoom.GetLocalInventory().ColorlessCardEntries).ToList();
+        var allEntries = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().CharacterCardEntries
+            .Concat(RunManager.Instance.MerchantSynchronizer.GetLocalInventory().ColorlessCardEntries).ToList();
         if (idx < 0 || idx >= allEntries.Count)
             return Error($"Invalid card index {idx}");
 
@@ -1204,7 +1225,7 @@ public class RunSimulator
 
         try
         {
-            entry.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()).GetAwaiter().GetResult();
+            entry.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false).GetAwaiter().GetResult();
             _syncCtx.Pump();
             Log($"Bought card: {entry.CreationResult?.Card?.GetType().Name ?? "?"} for {entry.Cost}g");
         }
@@ -1221,7 +1242,7 @@ public class RunSimulator
             return Error("buy_relic requires 'relic_index'");
 
         var idx = Convert.ToInt32(args["relic_index"]);
-        var entries = merchantRoom.GetLocalInventory().RelicEntries;
+        var entries = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().RelicEntries;
         if (idx < 0 || idx >= entries.Count) return Error($"Invalid relic index {idx}");
 
         var entry = entries[idx];
@@ -1234,8 +1255,8 @@ public class RunSimulator
             // Adroit, #80). Run the purchase on a background task and yield as soon as a
             // pending selection appears so the caller can resolve it; the background task
             // continues once the selector's TCS is fed by select_cards.
-            var inv = merchantRoom.GetLocalInventory();
-            var task = Task.Run(() => entry.OnTryPurchaseWrapper(inv));
+            var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
+            var task = Track(Task.Run(() => entry.OnTryPurchaseUnsynchronized(inv, false)));
             for (int i = 0; i < 100; i++)
             {
                 _syncCtx.Pump();
@@ -1266,7 +1287,7 @@ public class RunSimulator
             return Error("buy_potion requires 'potion_index'");
 
         var idx = Convert.ToInt32(args["potion_index"]);
-        var entries = merchantRoom.GetLocalInventory().PotionEntries;
+        var entries = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().PotionEntries;
         if (idx < 0 || idx >= entries.Count) return Error($"Invalid potion index {idx}");
 
         var entry = entries[idx];
@@ -1275,7 +1296,7 @@ public class RunSimulator
 
         try
         {
-            entry.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()).GetAwaiter().GetResult();
+            entry.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false).GetAwaiter().GetResult();
             _syncCtx.Pump();
             Log($"Bought potion: {entry.Model.GetType().Name} for {entry.Cost}g");
         }
@@ -1293,14 +1314,14 @@ public class RunSimulator
         if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
             return Error("Not in a shop");
 
-        var removal = merchantRoom.GetLocalInventory().CardRemovalEntry;
+        var removal = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().CardRemovalEntry;
         if (removal == null) return Error("No card removal available");
         if (player.Gold < removal.Cost) return Error("Not enough gold");
 
         try
         {
             // Run on background thread so card selection can pause (same pattern as event options)
-            var task = Task.Run(() => removal.OnTryPurchaseWrapper(merchantRoom.GetLocalInventory()));
+            var task = Track(Task.Run(() => removal.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false)));
             for (int i = 0; i < 100; i++)
             {
                 _syncCtx.Pump();
@@ -1512,7 +1533,7 @@ public class RunSimulator
             try
             {
                 // Run on background thread so Smith card selection can pause
-                var task = Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex));
+                var task = Track(Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex)));
                 for (int i = 0; i < 100; i++)
                 {
                     _syncCtx.Pump();
@@ -1566,7 +1587,7 @@ public class RunSimulator
                 {
                     // DetectDecisionPoint waits for completion or the next external prompt.
                     // The task remains tracked across select_cards / rewards / bundles.
-                    _pendingEventOptionTask = Task.Run(() => options[optionIndex].Chosen());
+                    _pendingEventOptionTask = Track(Task.Run(() => options[optionIndex].Chosen()));
                 }
 
                 // Note: do NOT force-finish on `optCountAfter == optCountBefore`. Events can
@@ -1583,7 +1604,7 @@ public class RunSimulator
     private Dictionary<string, object?> DoLeaveRoom(Player player)
     {
         Log("Leaving room");
-        try { RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult(); }
+        try { RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult(); }
         catch { }
         _syncCtx.Pump();
         WaitForActionExecutor();
@@ -1657,7 +1678,7 @@ public class RunSimulator
             }
         }
 
-        RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult();
+        RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult();
         WaitForActionExecutor();
         return DetectDecisionPoint();
     }
@@ -2372,7 +2393,7 @@ public class RunSimulator
     {
         try
         {
-            RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult();
+            RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult();
             _syncCtx.Pump();
         }
         catch { }
@@ -2395,7 +2416,7 @@ public class RunSimulator
             Log($"Event {localEvent?.GetType().Name ?? "null"} finished, proceeding");
             try
             {
-                RunManager.Instance.ProceedFromTerminalRewardsScreen().GetAwaiter().GetResult();
+                RunManager.Instance.ProceedFromTerminalRewardsScreenAsync().GetAwaiter().GetResult();
                 _syncCtx.Pump();
             }
             catch { }
@@ -2587,7 +2608,7 @@ public class RunSimulator
 
     private Dictionary<string, object?> ShopState(MerchantRoom merchantRoom, Player player)
     {
-        var inv = merchantRoom.GetLocalInventory();
+        var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
         if (inv == null) { ForceToMap(); return MapSelectState(); }
 
         var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
@@ -2652,7 +2673,7 @@ public class RunSimulator
             ["is_stocked"] = e.IsStocked,
         }).ToList();
 
-        var removal = merchantRoom.GetLocalInventory().CardRemovalEntry;
+        var removal = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().CardRemovalEntry;
 
         return new Dictionary<string, object?>
         {
@@ -2691,7 +2712,8 @@ public class RunSimulator
                 // results, then grant them ourselves after the pick resolves (granting inside the
                 // event — mid action-execution — risks re-entrancy).
                 List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>? awarded = null;
-                Action<List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>> capture = r => awarded = r;
+                Action<List<MegaCrit.Sts2.Core.Entities.TreasureRelicPicking.RelicPickingResult>, bool> capture =
+                    (r, _) => (awarded ??= new()).AddRange(r);
                 relicSync.RelicsAwarded += capture;
                 try
                 {
@@ -3060,6 +3082,9 @@ public class RunSimulator
         // moves (e.g. BygoneEffigy.WakeMove) NRE in headless and break the enemy turn.
         PatchTalkCmd();
 
+        // Event options call Godot objects (sound, screen shake, portraits) that do not exist here.
+        MissingGodotObjectPatches.Install();
+
         // Initialize localization system (needed for events, cards, etc.)
         InitLocManager();
 
@@ -3273,9 +3298,40 @@ public class RunSimulator
 
         public bool HasPending => _pendingTcs != null && !_pendingTcs.Task.IsCompleted;
 
+        private volatile bool _abandoned;
+
+        /// <summary>
+        /// The run this selector served is over. Its game code must not carry on inside a later run:
+        /// a thread blocked in GetSelectedCardReward is released with an exception instead of an answer.
+        /// </summary>
+        public void Abandon()
+        {
+            _abandoned = true;
+            _rewardWait?.Set();
+        }
+
+        /// <summary>
+        /// Cancel the selection the abandoned run is waiting on, so that the game code waiting on it
+        /// ends now, with a cancellation, instead of staying parked for the life of the process.
+        /// </summary>
+        public void CancelAbandonedSelection()
+        {
+            var parked = _pendingTcs;
+            PendingOptions = null;
+            _pendingTcs = null;
+            parked?.TrySetCanceled();
+        }
+
+        private void ThrowIfAbandoned()
+        {
+            if (_abandoned)
+                throw new OperationCanceledException("The run this prompt belonged to was abandoned.");
+        }
+
         public Task<IEnumerable<CardModel>> GetSelectedCards(
             IEnumerable<CardModel> options, int minSelect, int maxSelect)
         {
+            ThrowIfAbandoned();
             var optList = options.ToList();
             if (optList.Count == 0)
                 return Task.FromResult<IEnumerable<CardModel>>(Array.Empty<CardModel>());
@@ -3334,6 +3390,7 @@ public class RunSimulator
             IReadOnlyList<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult> options,
             IReadOnlyList<CardRewardAlternative> alternatives)
         {
+            ThrowIfAbandoned();
             if (options.Count == 0) return default;  // Skip
 
             // Store pending and block until main loop resolves
@@ -3343,6 +3400,7 @@ public class RunSimulator
 
             Console.Error.WriteLine($"[SIM] Card reward pending: {options.Count} cards (blocking)");
             _rewardWait.Wait(TimeSpan.FromSeconds(300)); // Wait up to 5 min
+            ThrowIfAbandoned();
 
             var choice = _rewardChoice;
             PendingRewardCards = null;
@@ -3850,12 +3908,44 @@ public class RunSimulator
         };
     }
 
+    /// <summary>
+    /// End the current run, if any, and return the simulator to use for the next one.
+    /// A process can play any number of runs, one after another. The next run gets a new
+    /// simulator so that none of this one's per-run state can leak into it. A simulator
+    /// that has no run yet is returned as it is, so whoever created it keeps a valid reference.
+    /// </summary>
+    public RunSimulator AbandonRun()
+    {
+        if (_runState == null) return this;
+        CleanUp();
+        return new RunSimulator();
+    }
+
+    /// <summary>End the current run, if any. Safe to call when no run is in progress.</summary>
     public void CleanUp()
     {
         try
         {
+            // Game code of this run may be parked on a player prompt, and must never resume inside
+            // a later run. A thread blocked on a card reward is released with an exception and given
+            // a moment to unwind. A parked card selection is cancelled below, once the run is torn down.
+            var rewardWasPending = _cardSelector.HasPendingReward;
+            _cardSelector.Abandon();
+            if (rewardWasPending)
+            {
+                try { Task.WaitAll(_backgroundTasks.Where(t => !t.IsCompleted).ToArray(), 2000); }
+                catch (AggregateException) { }  // the released tasks end with OperationCanceledException
+            }
+
             if (RunManager.Instance.IsInProgress)
                 RunManager.Instance.CleanUp(graceful: true);
+
+            // A monster's move can ask the player to choose a card, which parks the combat's turn
+            // loop in the enemy turn. The game starts the next combat only after the previous
+            // turn loop has ended, so a loop left parked here would stall the next run's first fight.
+            // Cancelling the selection ends it the way the game ends any loop of a torn-down combat.
+            _cardSelector.CancelAbandonedSelection();
+            _syncCtx.Pump();
             _runState = null;
             _combatTurnTimedOut = false;
         }
@@ -3863,6 +3953,56 @@ public class RunSimulator
         {
             Log($"CleanUp exception: {ex.Message}");
         }
+        finally
+        {
+            // These outlive the run; drop what this run left on them.
+            UnhookCombatEvents();
+            _syncCtx.Clear();
+            if (ReferenceEquals(LocPatches._bundleSimRef, this)) LocPatches._bundleSimRef = null;
+            ForgetRecordedSaveCalls();
+        }
+    }
+
+    /// <summary>
+    /// In test mode the game saves through MockGodotFileIo, which records every call it receives,
+    /// arguments included: one full run save per room entered. Nothing here reads that record and
+    /// the game never trims it, so a process that plays run after run has to.
+    /// </summary>
+    private static void ForgetRecordedSaveCalls()
+    {
+        if (!_modelDbInitialized) return;  // no run ever started, so the save manager is not set up
+        try
+        {
+            SaveManager.Instance.CurrentRunSaveTask?.Wait(1000);  // do not clear under a save in flight
+            var store = typeof(SaveManager).GetField("_saveStore", NonPublic)?.GetValue(SaveManager.Instance);
+            (store as MegaCrit.Sts2.Core.Saves.Test.MockGodotFileIo)?.Calls.Clear();
+        }
+        catch (Exception ex)
+        {
+            Log($"ForgetRecordedSaveCalls exception: {ex.Message}");
+        }
+    }
+
+    private void HookCombatEvents()
+    {
+        _onTurnStarted = _ => _turnStarted.Set();
+        _onCombatEnded = _ => _combatEnded.Set();
+        CombatManager.Instance.TurnStarted += _onTurnStarted;
+        CombatManager.Instance.CombatEnded += _onCombatEnded;
+    }
+
+    private void UnhookCombatEvents()
+    {
+        if (_onTurnStarted != null) CombatManager.Instance.TurnStarted -= _onTurnStarted;
+        if (_onCombatEnded != null) CombatManager.Instance.CombatEnded -= _onCombatEnded;
+        _onTurnStarted = null;
+        _onCombatEnded = null;
+    }
+
+    private T Track<T>(T task) where T : Task
+    {
+        _backgroundTasks.Add(task);
+        return task;
     }
 
     #endregion

@@ -10,5 +10,10 @@
     <Reference Include="0Harmony">
       <HintPath>../../lib/0Harmony.dll</HintPath>
     </Reference>
+    <!-- The Godot stubs, for stand-in game code that calls a Godot object. Loaded from the engine's folder at run time. -->
+    <Reference Include="GodotSharp">
+      <HintPath>../../src/GodotStubs/bin/Debug/net9.0/GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
   </ItemGroup>
 </Project>
