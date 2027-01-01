@@ -3302,13 +3302,24 @@ public class RunSimulator
 
         /// <summary>
         /// The run this selector served is over. Its game code must not carry on inside a later run:
-        /// a pending GetSelectedCards task is never completed, and a thread blocked in
-        /// GetSelectedCardReward is released with an exception instead of an answer.
+        /// a thread blocked in GetSelectedCardReward is released with an exception instead of an answer.
         /// </summary>
         public void Abandon()
         {
             _abandoned = true;
             _rewardWait?.Set();
+        }
+
+        /// <summary>
+        /// Cancel the selection the abandoned run is waiting on, so that the game code waiting on it
+        /// ends now, with a cancellation, instead of staying parked for the life of the process.
+        /// </summary>
+        public void CancelAbandonedSelection()
+        {
+            var parked = _pendingTcs;
+            PendingOptions = null;
+            _pendingTcs = null;
+            parked?.TrySetCanceled();
         }
 
         private void ThrowIfAbandoned()
@@ -3916,8 +3927,8 @@ public class RunSimulator
         try
         {
             // Game code of this run may be parked on a player prompt, and must never resume inside
-            // a later run. A parked card selection is simply never answered. A thread blocked on a
-            // card reward is released with an exception and given a moment to unwind.
+            // a later run. A thread blocked on a card reward is released with an exception and given
+            // a moment to unwind. A parked card selection is cancelled below, once the run is torn down.
             var rewardWasPending = _cardSelector.HasPendingReward;
             _cardSelector.Abandon();
             if (rewardWasPending)
@@ -3928,6 +3939,13 @@ public class RunSimulator
 
             if (RunManager.Instance.IsInProgress)
                 RunManager.Instance.CleanUp(graceful: true);
+
+            // A monster's move can ask the player to choose a card, which parks the combat's turn
+            // loop in the enemy turn. The game starts the next combat only after the previous
+            // turn loop has ended, so a loop left parked here would stall the next run's first fight.
+            // Cancelling the selection ends it the way the game ends any loop of a torn-down combat.
+            _cardSelector.CancelAbandonedSelection();
+            _syncCtx.Pump();
             _runState = null;
             _combatTurnTimedOut = false;
         }

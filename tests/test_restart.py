@@ -160,6 +160,20 @@ def test_restart_while_a_card_selection_is_pending_in_combat(game):
     assert_same_run(actual, expected)
 
 
+def test_restart_while_a_monster_is_waiting_for_the_player_to_choose_a_card(game):
+    expected = fresh_trace("restart-second")
+
+    state = game.start(seed="restart-first")
+    game.skip_neow(state)
+    game.enter_room("combat", encounter="KNOWLEDGE_DEMON_BOSS")  # its first move offers a choice of two curses
+    state = game.act("end_turn")
+    assert state["decision"] == "card_select"  # the enemy's turn is paused mid-move
+
+    actual = play(game, game.start(seed="restart-second"))
+
+    assert_same_run(actual, expected)
+
+
 def test_restart_while_a_card_reward_is_pending(game):
     expected = fresh_trace("restart-second")
 
