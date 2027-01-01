@@ -24,7 +24,7 @@ cd sts2-cli
 
 Or just run `python3 python/play.py` — it auto-detects and sets up on first run.
 
-Tested with **v0.111.0 (Steam public-beta, build 24724944)**. After updating the
+Tested with **v0.115.0 (Steam public-beta, build 27301894)**. After updating the
 installed game in Steam, rerun `./setup.sh` to refresh the engine DLLs, patches,
 and official English/Chinese localization, then rebuild. Other game versions
 may require adapter changes.
@@ -146,7 +146,7 @@ cd sts2-cli
 
 或者直接运行 `python3 python/play.py`，首次会自动完成 setup。
 
-已验证 **v0.111.0（Steam public-beta，构建 24724944）**。通过 Steam 更新游戏后，
+已验证 **v0.115.0（Steam public-beta，构建 27301894）**。通过 Steam 更新游戏后，
 请重新运行 `./setup.sh`，同步游戏 DLL、补丁和官方中英文文本并重新编译。
 其他游戏版本可能需要修改适配代码。
 
