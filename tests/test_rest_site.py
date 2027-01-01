@@ -1,4 +1,6 @@
 """Tests for rest site / campfire."""
+import time
+
 import pytest
 
 
@@ -55,3 +57,45 @@ class TestRestSiteActions:
         state = game.act("choose_option", option_index=smith["index"])
         assert state["decision"] == "card_select"
         assert len(state.get("cards", [])) > 0
+
+
+class TestRestSiteAnswersAtOnce:
+    """A rest-site option takes the game a few milliseconds, and the answer comes when it is done.
+
+    The host used to wait a fixed 200 ms on top, for every option, whether or not anything was left to do.
+    """
+
+    A_FIXED_WAIT_WOULD_TAKE_LONGER_THAN = 0.1  # seconds
+
+    def test_heal_is_complete_when_the_answer_arrives(self, game):
+        state = game.start(seed="rsa1")
+        game.skip_neow(state)
+        game.set_player(hp=30, max_hp=80)
+        state = game.enter_room("rest_site")
+        heal = next(o for o in state["options"] if o["option_id"] == "HEAL")
+
+        started = time.perf_counter()
+        state = game.act("choose_option", option_index=heal["index"])
+        took = time.perf_counter() - started
+
+        assert state["decision"] == "map_select"
+        assert state["player"]["hp"] == 54  # resting heals 30% of max HP: 30 + 24
+        assert took < self.A_FIXED_WAIT_WOULD_TAKE_LONGER_THAN
+
+    def test_smith_has_upgraded_the_card_when_the_answer_arrives(self, game):
+        state = game.start(seed="rsa3")
+        game.skip_neow(state)
+        state = game.enter_room("rest_site")
+        smith = next(o for o in state["options"] if o["option_id"] == "SMITH")
+        state = game.act("choose_option", option_index=smith["index"])
+        chosen = state["cards"][0]
+
+        started = time.perf_counter()
+        state = game.act("select_cards", indices="0")
+        took = time.perf_counter() - started
+
+        assert state["decision"] == "map_select"
+        upgraded = [card for card in state["player"]["deck"] if card["upgraded"]]
+        assert [card["id"] for card in upgraded] == [chosen["id"]]  # the chosen card, and only that one
+        assert upgraded[0]["stats"] == chosen["after_upgrade"]["stats"]
+        assert took < self.A_FIXED_WAIT_WOULD_TAKE_LONGER_THAN

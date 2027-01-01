@@ -235,6 +235,8 @@ public class RunSimulator
     private TaskCompletionSource<IEnumerable<CardModel>>? _pendingBundleTcs;
     // Game code started off the main thread because it may park on a player prompt.
     private readonly List<Task> _backgroundTasks = new();
+    // The option last chosen at a rest site. It runs in the background because SMITH pauses on a card selection.
+    private Task? _restSiteOption;
     // Handlers this run hooked onto the process-wide CombatManager; CleanUp unhooks them.
     private Action<CombatState>? _onTurnStarted;
     private Action<CombatRoom>? _onCombatEnded;
@@ -1384,12 +1386,10 @@ public class RunSimulator
         _syncCtx.Pump();
         WaitForActionExecutor();
 
-        // Extra wait for rest-site SMITH: the background ChooseLocalOption task
-        // needs time to complete the upgrade after card selection resolves.
+        // Rest-site SMITH: the option was paused on this card selection and completes the upgrade now.
         if (_runState?.CurrentRoom is RestSiteRoom)
         {
-            Thread.Sleep(200);
-            _syncCtx.Pump();
+            WaitForRestSiteOption();
             WaitForActionExecutor();
             // Force to map after SMITH completes (same pattern as HEAL)
             Log("Card selection in rest site (SMITH), forcing to map");
@@ -1533,21 +1533,13 @@ public class RunSimulator
             try
             {
                 // Run on background thread so Smith card selection can pause
-                var task = Track(Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex)));
-                for (int i = 0; i < 100; i++)
-                {
-                    _syncCtx.Pump();
-                    if (_cardSelector.HasPending) break;
-                    if (task.IsCompleted) break;
-                    Thread.Sleep(10);
-                }
+                _restSiteOption = Track(Task.Run(() => RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(optionIndex)));
+                WaitForRestSiteOption();
                 if (_cardSelector.HasPending)
                 {
                     WaitForActionExecutor();
                     return DetectDecisionPoint();
                 }
-                if (!task.IsCompleted) task.Wait(2000);
-                _syncCtx.Pump();
             }
             catch (Exception ex)
             {
@@ -1559,10 +1551,9 @@ public class RunSimulator
             if (!_cardSelector.HasPending)
             {
                 Log("Rest site: option chosen (non-Smith), waiting for action then forcing to map");
-                // Give the action time to complete (heal HP, dig for relic, etc.)
+                // The option has ended, so its effect (heal HP, dig for relic, etc.) is complete;
+                // all that can remain is actions it queued.
                 WaitForActionExecutor();
-                _syncCtx.Pump();
-                Thread.Sleep(200);
                 _syncCtx.Pump();
                 WaitForActionExecutor();
                 ForceToMap();
@@ -2874,6 +2865,23 @@ public class RunSimulator
         {
             Log($"WaitForActionExecutor exception: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Wait until the rest-site option in progress has ended or is paused on a card selection (3 s at most).
+    /// </summary>
+    private void WaitForRestSiteOption()
+    {
+        var option = _restSiteOption;
+        if (option == null) return;
+        for (int i = 0; i < 3000 && !option.IsCompleted && !_cardSelector.HasPending; i++)
+        {
+            _syncCtx.Pump();
+            Thread.Sleep(1);
+        }
+        _syncCtx.Pump();
+        if (option.IsFaulted)
+            Log($"Rest site ChooseLocalOption failed: {option.Exception?.GetBaseException().Message}");
     }
 
     private void SpinWaitForCombatStable()
