@@ -3082,6 +3082,9 @@ public class RunSimulator
         // moves (e.g. BygoneEffigy.WakeMove) NRE in headless and break the enemy turn.
         PatchTalkCmd();
 
+        // Event options call Godot objects (sound, screen shake, portraits) that do not exist here.
+        MissingGodotObjectPatches.Install();
+
         // Initialize localization system (needed for events, cards, etc.)
         InitLocManager();
 

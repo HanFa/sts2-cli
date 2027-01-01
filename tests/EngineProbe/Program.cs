@@ -24,6 +24,11 @@ internal static class Program
         };
 
         var adapter = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(engineBin, "Sts2Headless.dll"));
+        if (args[1] == "godot-calls")
+        {
+            Console.WriteLine(JsonSerializer.Serialize(GodotCalls.Run(adapter)));
+            return;
+        }
         var simType = adapter.GetType("Sts2Headless.RunSimulator", true)!;
         var sim = Activator.CreateInstance(simType)!;
         var router = adapter.GetType("Sts2Headless.Program", true)!

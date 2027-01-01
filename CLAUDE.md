@@ -30,6 +30,7 @@ Expected: `Completed: 5/5` for every character.
 
 - `src/Sts2Headless/RunSimulator.cs` — game lifecycle, decision point detection, state serialization
 - `src/Sts2Headless/Program.cs` — JSON command router
+- `src/Sts2Headless/MissingGodotObjectPatches.cs` — makes event code skip calls on Godot objects that do not exist headless
 - `src/GodotStubs/` — replacement GodotSharp.dll (no-op Godot types)
 - `python/play.py` — interactive terminal player
 - `python/play_full_run.py` — batch testing tool
