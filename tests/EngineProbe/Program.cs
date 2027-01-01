@@ -29,6 +29,17 @@ internal static class Program
             Console.WriteLine(JsonSerializer.Serialize(GodotCalls.Run(adapter)));
             return;
         }
+        if (args[1] == "capitalize")
+        {
+            Console.WriteLine(JsonSerializer.Serialize(GodotStubs.Capitalized("move_local_x", "sceneFile_path", "2D, FPS, PNG", "IRONCLAD")));
+            return;
+        }
+        if (args[1] == "unreadable-model-methods")
+        {
+            var sts2 = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(root, "lib", "sts2.dll"));
+            Console.WriteLine(JsonSerializer.Serialize(ModelMethods.FindUnreadable(sts2)));
+            return;
+        }
         var simType = adapter.GetType("Sts2Headless.RunSimulator", true)!;
         var sim = Activator.CreateInstance(simType)!;
         var router = adapter.GetType("Sts2Headless.Program", true)!

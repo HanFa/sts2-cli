@@ -15,6 +15,10 @@ public class GodotObject
         return new SignalAwaiter();
     }
 
+    // No signal is ever emitted here and there is no frame to defer a call to.
+    public Error Connect(StringName signal, Callable callable, uint flags = 0) => Error.Ok;
+    public Variant CallDeferred(StringName method, params Variant[] args) => default;
+
     // Bridge methods overridden in generated code
     protected virtual void SaveGodotObjectData(GodotSerializationInfo info) { }
     protected virtual void RestoreGodotObjectData(GodotSerializationInfo info) { }
@@ -58,6 +62,7 @@ public class Node : GodotObject
 
     public T? GetNodeOrNull<T>(string path) where T : class => null;
     public T? GetNodeOrNull<T>(NodePath path) where T : class => null;
+    public Node? GetNodeOrNull(NodePath path) => null;
     public T GetNode<T>(string path) where T : class => default!;
     public T GetNode<T>(NodePath path) where T : class => default!;
 
@@ -89,8 +94,7 @@ public class Node : GodotObject
     public bool IsAncestorOf(Node node) => false;
     public bool IsInsideTree() => false;
     public int GetChildCount(bool includeInternal = false) => _children.Count;
-
-    public void CallDeferred(StringName method, params Variant[] args) { }
+    public int GetIndex(bool includeInternal = false) => _parent?._children.IndexOf(this) ?? -1;
 
     public virtual void _Ready() { }
     public virtual void _EnterTree() { }
