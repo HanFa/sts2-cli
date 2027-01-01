@@ -6,13 +6,14 @@ using MegaCrit.Sts2.Core.Models;
 namespace Sts2Headless;
 
 /// <summary>
-/// Event code in the game calls straight into Godot objects for presentation: play a sound, shake
-/// the screen, swap the portrait, instantiate an effect scene. Headless, those objects do not
-/// exist (NGame.Instance and the like are null, scenes do not load), and where the game has no
-/// null check the call throws. The rest of the option is then lost: the gold, the next page of
-/// options, finishing the event.
+/// The game's models (events, monsters, cards, relics, powers...) call straight into Godot
+/// objects for presentation: play a sound, shake the screen, swap a portrait, animate the boss
+/// background. Headless, those objects do not exist (NGame.Instance, NAudioManager.Instance and
+/// the like are null, scenes do not load), and where the game has no null check the call throws.
+/// Whatever was running is then cut short: an event option loses its gold and its next page, a
+/// card that kills such a monster never reaches the discard pile and the fight does not end.
 ///
-/// This rewrites every call on a Godot object in the event classes so that a missing object
+/// This rewrites every call on a Godot object in the model classes so that a missing object
 /// skips the call. A skipped call that returns a value returns that type's default.
 /// </summary>
 internal static class MissingGodotObjectPatches
@@ -22,7 +23,7 @@ internal static class MissingGodotObjectPatches
         var harmony = new Harmony("sts2headless.missinggodotobjects");
         var transpiler = new HarmonyMethod(typeof(MissingGodotObjectPatches), nameof(SkipCallsOnMissingObjects));
         var patched = 0;
-        foreach (var method in EventMethods().Where(CallsAGodotObject))
+        foreach (var method in MethodsThatMayCallAGodotObject())
         {
             try
             {
@@ -34,37 +35,61 @@ internal static class MissingGodotObjectPatches
                 Console.Error.WriteLine($"[WARN] Failed to patch {method.DeclaringType?.FullName}.{method.Name}: {ex.Message}");
             }
         }
-        Console.Error.WriteLine($"[INFO] Patched {patched} event methods to skip calls on missing Godot objects");
+        Console.Error.WriteLine($"[INFO] Patched {patched} model methods to skip calls on missing Godot objects");
     }
 
     /// <summary>
-    /// Every method of every event the game registers, including the classes the compiler nests
-    /// inside an event class for async methods and lambdas: that is where the body of an option
-    /// handler ends up. The abstract base classes are not in the game's list and stay as they are.
+    /// Looked for in every model the game registers. The abstract base classes are not in the
+    /// game's list and stay as they are. There are some 15,000 methods to look at, on every
+    /// start of the host, so the models are spread over the processor's cores.
     /// </summary>
-    private static IEnumerable<MethodBase> EventMethods()
+    private static List<MethodBase> MethodsThatMayCallAGodotObject() =>
+        AbstractModelSubtypes.All.AsParallel().AsOrdered()
+            .SelectMany(model => MethodsOf(model).Where(MayCallAGodotObject))
+            .ToList();
+
+    /// <summary>
+    /// Includes the classes the compiler nests inside a model class for async methods and
+    /// lambdas: that is where the body of an option handler or a monster's move ends up.
+    /// </summary>
+    private static IEnumerable<MethodBase> MethodsOf(Type model)
     {
         const BindingFlags declaredHere = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static
                                           | BindingFlags.Public | BindingFlags.NonPublic;
-        return AbstractModelSubtypes.All
-            .Where(type => typeof(EventModel).IsAssignableFrom(type))
-            .SelectMany(WithNestedTypes)
+        return WithNestedTypes(model)
             .SelectMany(type => type.GetMethods(declaredHere))
-            .Where(method => method.GetMethodBody() != null && !method.ContainsGenericParameters);
+            .Where(method => !method.ContainsGenericParameters);
     }
 
     private static IEnumerable<Type> WithNestedTypes(Type type) =>
         type.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic).SelectMany(WithNestedTypes).Prepend(type);
 
-    private static bool CallsAGodotObject(MethodBase method)
+    /// <summary>
+    /// A quick look at the method's raw bytes for a callvirt followed by a method of a Godot
+    /// object. Bytes inside another instruction can look like that too; such a method is then
+    /// handed to the rewrite, which reads the instructions properly and finds nothing to change.
+    /// </summary>
+    private static bool MayCallAGodotObject(MethodBase method)
+    {
+        var code = method.GetMethodBody()?.GetILAsByteArray();
+        if (code == null) return false;
+        for (var at = 0; at + 4 < code.Length; at++)
+        {
+            if (code[at] == OpCodes.Callvirt.Value && IsMethodOfAGodotObject(method.Module, BitConverter.ToInt32(code, at + 1)))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsMethodOfAGodotObject(Module module, int token)
     {
         try
         {
-            return PatchProcessor.GetOriginalInstructions(method).Any(IsCallOnAGodotObject);
+            return typeof(Godot.GodotObject).IsAssignableFrom(module.ResolveMethod(token)?.DeclaringType);
         }
         catch (Exception)
         {
-            return false;  // uses a Godot member the stubs lack: cannot be read, so cannot be patched
+            return false;  // not a method token after all, or a Godot member the stubs lack
         }
     }
 
