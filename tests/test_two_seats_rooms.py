@@ -177,6 +177,49 @@ class TestEventOfOnesOwn:
         assert after["seats_to_act"] == [0, 1]
         assert potions(after, 1) == ["Glowwater Potion"]
 
+    def test_a_seat_may_walk_away_from_its_event(self, party):
+        first = party.enter_room("event", event="DROWNING_BEACON")
+
+        waiting = party.act("leave_room", seat=0)
+
+        assert waiting["decision"] == "event_choice", waiting
+        assert waiting["seat"] == 1 and waiting["seats_to_act"] == [1]
+
+        after = party.act("choose_option", seat=1, option_index=option(first, "Bottle"))
+
+        assert after["decision"] == "map_select", after
+        assert (potions(after, 0), potions(after, 1)) == ([], ["Glowwater Potion"])
+
+    @pytest.mark.parametrize("seat", [0, 1])
+    def test_cards_an_event_offers_a_seat_are_that_seats_to_take_or_leave(self, party, seat):
+        other = 1 - seat
+        first = party.enter_room("event", event="COLORFUL_PHILOSOPHERS")  # three card rewards in a row
+        deck = names(first["players"][seat]["deck"])
+
+        offered = party.act("choose_option", seat=seat, option_index=0)
+
+        assert offered["decision"] == "card_reward", offered
+        assert offered["seat"] == seat and offered["from_event"] is True
+        assert party.decision(other)["decision"] == "event_choice"  # the other seat still has its own choice
+
+        taken = party.act("select_card_reward", seat=seat, card_index=1)
+
+        assert taken["decision"] == "card_reward" and taken["seat"] == seat
+        assert names(taken["players"][seat]["deck"]) == deck + [offered["cards"][1]["name"]]
+        assert names(taken["cards"]) != names(offered["cards"])
+
+        skipped = party.act("skip_card_reward", seat=seat)
+
+        assert skipped["decision"] == "card_reward" and skipped["seat"] == seat
+        assert len(skipped["players"][seat]["deck"]) == len(deck) + 1
+
+        last = party.act("select_card_reward", seat=seat, card_index=0)
+
+        assert last["decision"] == "event_choice", last
+        assert last["seat"] == other and last["seats_to_act"] == [other]
+        assert names(last["players"][seat]["deck"]) == deck + [offered["cards"][1]["name"], skipped["cards"][0]["name"]]
+        assert len(last["players"][other]["deck"]) == len(first["players"][other]["deck"])
+
 
 class TestSharedEvent:
     def test_the_seats_vote_on_one_event(self, party):
@@ -574,6 +617,15 @@ class TestTreasure:
         assert after["decision"] == "map_select", after
         assert relics(after, 0) == ["Burning Blood", on_offer[1]]
         assert relics(after, 1) == ["Ring of the Snake"]
+
+    def test_leaving_the_chest_is_taking_nothing(self, chest):
+        chest.act("pick_relic", seat=0, relic_index=0)
+
+        after = chest.act("leave_room", seat=1)
+
+        assert after["decision"] == "map_select", after
+        assert relics(after, 1) == ["Ring of the Snake"]
+        assert len(relics(after, 0)) == 2
 
     def test_a_seat_picks_only_once(self, chest):
         chest.act("pick_relic", seat=0, relic_index=1)

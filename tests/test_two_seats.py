@@ -259,3 +259,22 @@ class TestAllies:
         after = allies.act("use_potion", seat=1, potion_index=0)
 
         assert [p["block"] for p in after["players"]] == [0, 12]
+
+
+class TestCharacters:
+    def test_what_only_one_character_has_is_shown_for_its_seat(self, game):
+        game.start_seats(["Defect", "Necrobinder"], seed="two_seats")
+        state = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+
+        defect, necrobinder = state["players"]
+        assert defect["orb_slots"] == 3 and "osty" not in defect
+        assert necrobinder["osty"]["alive"] is True and "orbs" not in necrobinder
+        assert "orbs" in game.decision(0) and "osty" in game.decision(1)
+
+    def test_the_same_character_may_sit_in_both_seats(self, game):
+        state = game.start_seats(["Regent", "Regent"], seed="two_seats")
+        state = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+
+        assert [p["name"] for p in state["players"]] == ["The Regent", "The Regent"]
+        assert [p["stars"] for p in state["players"]] == [3, 3]
+        assert state["seats_to_act"] == [0, 1]
