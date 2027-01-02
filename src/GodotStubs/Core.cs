@@ -17,6 +17,7 @@ public class GodotObject
 
     // No signal is ever emitted here and there is no frame to defer a call to.
     public Error Connect(StringName signal, Callable callable, uint flags = 0) => Error.Ok;
+    public void Disconnect(StringName signal, Callable callable) { }
     public Variant CallDeferred(StringName method, params Variant[] args) => default;
 
     // Bridge methods overridden in generated code
@@ -54,6 +55,7 @@ public class Node : GodotObject
     public virtual StringName Name { get; set; } = "";
 
     public Node? GetParent() => _parent;
+    public NodePath GetPath() => new(Name?.ToString() ?? "");
 
     public Godot.Collections.Array<Node> GetChildren(bool includeInternal = false)
     {
@@ -78,7 +80,7 @@ public class Node : GodotObject
         _children.Remove(child);
     }
 
-    public void Reparent(Node newParent)
+    public void Reparent(Node newParent, bool keepGlobalTransform = true)
     {
         _parent?.RemoveChild(this);
         newParent.AddChild(this);
@@ -126,6 +128,11 @@ public class SceneTree : MainLoop
 
 public class SceneTreeTimer : GodotObject
 {
+    public new class SignalName : GodotObject.SignalName
+    {
+        public static readonly StringName Timeout = "timeout";
+    }
+
     public event Action? Timeout;
 
     internal void FireTimeout()

@@ -40,6 +40,18 @@ internal static class Program
             Console.WriteLine(JsonSerializer.Serialize(ModelMethods.FindUnreadable(sts2)));
             return;
         }
+        if (args[1] == "unreadable-commands")
+        {
+            var sts2 = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(root, "lib", "sts2.dll"));
+            Console.WriteLine(JsonSerializer.Serialize(ModelMethods.FindUnreadableCommands(sts2)));
+            return;
+        }
+        if (args[1] == "unreadable-rest-site-options")
+        {
+            var sts2 = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(root, "lib", "sts2.dll"));
+            Console.WriteLine(JsonSerializer.Serialize(ModelMethods.FindUnreadableRestSiteOptions(sts2)));
+            return;
+        }
         var simType = adapter.GetType("Sts2Headless.RunSimulator", true)!;
         var sim = Activator.CreateInstance(simType)!;
         var router = adapter.GetType("Sts2Headless.Program", true)!

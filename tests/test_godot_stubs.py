@@ -10,6 +10,16 @@ def test_every_method_of_every_game_model_refers_only_to_members_that_exist(engi
     assert engine_probe("unreadable-model-methods")["unreadable"] == []
 
 
+def test_every_command_refers_only_to_members_that_exist(engine_probe):
+    # Among them the commands only a co-op run uses, such as handing a card to another player.
+    assert engine_probe("unreadable-commands")["unreadable"] == []
+
+
+def test_every_rest_site_option_refers_only_to_members_that_exist(engine_probe):
+    # MEND, which only a co-op run offers, lays out the screen where the player picks whom to heal.
+    assert engine_probe("unreadable-rest-site-options")["unreadable"] == []
+
+
 def test_capitalize_turns_an_identifier_into_words_that_each_start_with_a_capital(engine_probe):
     assert engine_probe("capitalize") == {
         # The examples in Godot's documentation.
