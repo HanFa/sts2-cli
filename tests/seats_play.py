@@ -40,6 +40,8 @@ def choose(state, rng):
     """The action the policy takes for the seat the reply is for: (action, args)."""
     decision = state["decision"]
     seat = {"seat": state["seat"]}
+    # With more than two seats, what is aimed at another player must say at which.
+    others = [p["seat"] for p in state["players"] if p["seat"] != state["seat"] and p["alive"]]
 
     if decision == "map_select":
         node = rng.choice(state["choices"])
@@ -55,6 +57,8 @@ def choose(state, rng):
         args = {**seat, "card_index": card["index"]}
         if card.get("target_type") == "AnyEnemy":
             args["target_index"] = rng.choice(enemies)["index"]
+        if card.get("target_type") == "AnyAlly" and len(others) > 1:
+            args["target_seat"] = rng.choice(others)
         return "play_card", args
 
     if decision == "event_choice":
@@ -69,7 +73,11 @@ def choose(state, rng):
         enabled = [o for o in state["options"] if o.get("is_enabled", True)]
         if not enabled:
             return "leave_room", seat
-        return "choose_option", {**seat, "option_index": rng.choice(enabled)["index"]}
+        chosen = rng.choice(enabled)
+        args = {**seat, "option_index": chosen["index"]}
+        if chosen.get("option_id") == "MEND" and len(others) > 1:
+            args["target_seat"] = rng.choice(others)
+        return "choose_option", args
 
     if decision == "card_reward":
         if state.get("can_skip") and rng.random() < 0.2:
