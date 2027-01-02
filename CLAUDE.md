@@ -47,3 +47,36 @@ Expected: `Completed: 5/5` for every character.
 
 - `card_select` decision uses key `cards` (not `options`) and action `select_cards` with comma-separated `indices`.
 - `AnyEnemy` cards/potions require `target_index` when ≥2 enemies are alive; with a single alive enemy the adapter auto-targets.
+
+### Co-op: several seats in one process
+
+A run with several players ("seats") is started with `{"cmd":"start_run","characters":["Ironclad","Silent"],"seed":"s"}`.
+With `character` (one player) nothing below applies and replies are what they always were. Code: `RunSimulator.Seats.cs`,
+`SeatsNetService.cs`; tests: `tests/test_two_seats*.py`; a whole-run driver: `tests/seats_play.py`.
+
+- **Every reply is for one seat** and adds three keys: `seat` (whose decision this is), `seats_to_act` (every seat that
+  has a decision now), `players` (one entry per seat: the usual player summary plus `seat`, `alive`, and in a fight
+  `energy`, `max_energy`, `hand`, `powers`, `draw_pile_count`, `discard_pile_count`, `ended_turn`).
+- **Every action names its seat** in `args` (`"seat": 1`). Without it the action is for the seat of the last reply.
+- **Which seat the reply is for**: the acting seat while it still has something to decide, else the lowest seat that
+  has. `{"cmd":"get_decision","seat":k}` shows seat k's decision and changes nothing; a seat with nothing to decide
+  gets `"decision":"waiting"`. When no seat has a decision the party moves on by itself (leaves the room, next turn).
+- Seats may act in any order. Nothing is decided for a seat except by the game's own dice.
+- **Map**: `select_map_node` is a vote, shown in `votes` (per seat `{col,row}` or null). A seat may vote again until
+  the last seat has voted; then the party moves, to a node the game draws among the votes.
+- **Fight**: each seat plays its own hand and ends its own turn; the enemies move when every living seat has ended
+  (`undo_end_turn` takes it back before that). A seat that ended its turn, or is dead, is refused. While a seat has a
+  card choice open in a fight, the other seats' fight actions are refused ("Seat k has a choice to make first").
+- **Targets among players**: `target_seat` for `AnyAlly` cards and `AnyPlayer`/`AnyAlly` potions. `AnyAlly` excludes
+  the user and is automatic with two seats; `AnyPlayer` defaults to the user.
+- **Events**: each seat answers its own copy (`choose_option`). A shared event has `shared: true` and `votes`; it
+  goes on once every seat has voted, with an option the game draws among the votes, applied to every player.
+- **Rewards**: after a fight each seat gets its own `card_reward`; gold, potions and relics are taken for it.
+- **Rest site**: one `choose_option` per seat. `MEND` heals another player (`target_seat`, automatic with two seats).
+  `leave_room` passes. **Shop**: every seat has its own stock and gold; `leave_room` when done.
+  The party leaves a room when every seat is done with it.
+- **Treasure**: decision `treasure` with `relics` and `picks`; `pick_relic {relic_index}` or `skip_relic` per seat.
+  When all have picked, the next reply carries `relics_awarded` (`seat`, `relic`, `how`) once.
+- **Death**: a dead player has `alive: false`, is not in `seats_to_act`, and is back with 1 hp after the fight.
+  `game_over` comes when every player is dead (`victory: false`) or the act 3 boss is beaten (`victory: true`).
+- Debug commands `set_player` and `set_draw_order` take `seat`.

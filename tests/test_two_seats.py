@@ -165,6 +165,47 @@ class TestCombat:
         assert refused["type"] == "error"
         assert "ended its turn" in refused["message"]
 
+    def test_a_seat_takes_back_the_end_of_its_turn_while_the_other_still_plays(self, seats):
+        seats.act("end_turn", seat=0)
+
+        back = seats.act("undo_end_turn", seat=0)
+
+        assert back["decision"] == "combat_play", back
+        assert back["seats_to_act"] == [0, 1]
+        assert [p["ended_turn"] for p in back["players"]] == [False, False]
+        strike = first_card(seats.decision(0), "Strike")
+        played = seats.act("play_card", seat=0, card_index=strike["index"], target_index=0)
+        assert played["decision"] == "combat_play" and played["seat"] == 0
+
+    def test_a_turn_that_was_not_ended_cannot_be_taken_back(self, seats):
+        refused = seats.act("undo_end_turn", seat=1)
+
+        assert refused["type"] == "error"
+
+    def test_a_card_choice_of_one_seat_holds_up_the_fight_for_the_other(self, game):
+        seats = game
+        seats.start_seats(PAIR, seed="two_seats")
+        seats.send({"cmd": "set_player", "seat": 1, "deck": ["SURVIVOR"] + ["STRIKE_SILENT"] * 6})
+        seats.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+        survivor = first_card(seats.decision(1), "Survivor")  # gain block, then discard a card of one's choice
+
+        asked = seats.act("play_card", seat=1, card_index=survivor["index"])
+
+        assert asked["decision"] == "card_select", asked
+        assert asked["seat"] == 1
+        assert asked["seats_to_act"] == [1]
+        assert seats.decision(0)["decision"] == "waiting"
+
+        strike = first_card(seats.decision(1)["players"][0], "Strike")
+        refused = seats.act("play_card", seat=0, card_index=strike["index"], target_index=0)
+        assert refused["type"] == "error" and "Seat 1 has a choice to make first" in refused["message"]
+
+        chosen = seats.act("select_cards", seat=1, indices="0")
+
+        assert chosen["decision"] == "combat_play", chosen
+        assert chosen["seats_to_act"] == [0, 1]
+        assert len(chosen["players"][1]["hand"]) == 7 - 2  # Survivor and the discarded card are gone
+
 
 class TestAllies:
     @pytest.fixture
