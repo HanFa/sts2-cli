@@ -84,3 +84,35 @@ class TestIdsForSeveralSeats:
         carried = [power["id"] for player in players for power in player["powers"] or []]
         assert carried and all(power.startswith("POWER.") for power in carried)
         assert all("upgraded" in card for player in players for card in player["hand"])
+
+
+class TestTheListOfAllIds:
+    """`list_ids` gives every id the game has for the things a reply can name, without a run."""
+
+    def test_it_is_answered_before_any_run_is_started(self, game):
+        listed = game.send({"cmd": "list_ids"})
+
+        assert listed["type"] == "ids"
+        assert len(listed["ids"]) == len(set(listed["ids"])) > 1000
+        assert all(AN_ID.match(an_id) for an_id in listed["ids"])
+
+    def test_it_has_the_ids_replies_use(self, game):
+        listed = game.send({"cmd": "list_ids"})
+
+        for an_id in ("CARD.BASH", "RELIC.BURNING_BLOOD", "POTION.FIRE_POTION", "POWER.VULNERABLE_POWER",
+                      "MONSTER.SHRINKER_BEETLE",
+                      "MONSTER.DECIMILLIPEDE_SEGMENT_FRONT",  # a monster the game has no text entry for
+                      "MONSTER.OSTY"):  # a monster that is in no encounter: it fights beside a player
+            assert an_id in listed["ids"], an_id
+        assert {an_id.split(".")[0] for an_id in listed["ids"]} == {"CARD", "RELIC", "POTION", "MONSTER", "POWER"}
+
+    def test_it_lists_the_kinds_of_enemy_intent_as_replies_spell_them(self, game):
+        listed = game.send({"cmd": "list_ids"})
+
+        assert {"Attack", "Buff", "DebuffStrong", "StatusCard"} <= set(listed["intents"])
+
+    def test_it_is_the_same_list_every_time_and_a_run_does_not_change_it(self, game):
+        before = game.send({"cmd": "list_ids"})
+        game.start(character="Ironclad", seed="ids")
+
+        assert game.send({"cmd": "list_ids"}) == before

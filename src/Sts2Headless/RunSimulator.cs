@@ -3143,6 +3143,27 @@ public partial class RunSimulator
         return ctx;
     }
 
+    /// <summary>
+    /// Every id the game has for the kinds of thing replies give an id for (cards, relics, potions, monsters, powers),
+    /// and the kinds of enemy intent as replies spell them. Needs no run.
+    /// </summary>
+    public static Dictionary<string, object?> ListIds()
+    {
+        EnsureModelDbInitialized();
+        // From the model types themselves, not from ModelDb.AllCards, ModelDb.Monsters...: those lists are made for
+        // the game's own needs (ModelDb.Monsters is only the monsters of the encounters, without Osty or Byrdpip).
+        var kinds = new[] { typeof(CardModel), typeof(RelicModel), typeof(PotionModel), typeof(MonsterModel), typeof(PowerModel) };
+        var ids = AbstractModelSubtypes.All
+            .Where(type => kinds.Any(kind => type.IsSubclassOf(kind)))
+            .Select(type => ModelDb.GetId(type).ToString());
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "ids",
+            ["ids"] = ids.Distinct().OrderBy(id => id, StringComparer.Ordinal).ToList(),
+            ["intents"] = Enum.GetNames<MegaCrit.Sts2.Core.MonsterMoves.Intents.IntentType>().ToList(),
+        };
+    }
+
     private static void EnsureModelDbInitialized()
     {
         if (_modelDbInitialized) return;

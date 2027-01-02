@@ -170,6 +170,9 @@ class Program
             case "get_map":
                 return sim.GetFullMap();
 
+            case "list_ids":
+                return RunSimulator.ListIds();
+
             case "set_player":
             {
                 var args = new Dictionary<string, JsonElement>();

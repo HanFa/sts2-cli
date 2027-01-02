@@ -47,8 +47,12 @@ Expected: `Completed: 5/5` for every character.
 
 - `card_select` decision uses key `cards` (not `options`) and action `select_cards` with comma-separated `indices`.
 - `AnyEnemy` cards/potions require `target_index` when ≥2 enemies are alive; with a single alive enemy the adapter auto-targets.
-- Whatever a reply names it also gives the game's id for, so a program need not read the (translated) name:
-  cards `CARD.*` (and `upgraded`), enemies `MONSTER.*`, powers `POWER.*`, relics `RELIC.*`, potions `POTION.*`.
+- Next to the (translated) name of a card, enemy, power, relic or potion a reply gives the game's id, so a program
+  need not read the name: cards `CARD.*` (and `upgraded`), enemies `MONSTER.*`, powers `POWER.*`, relics `RELIC.*`,
+  potions `POTION.*`. Orbs and Osty have no id in replies yet.
+- `{"cmd":"list_ids"}` (no run needed) answers `{"type":"ids","ids":[...],"intents":[...]}`: every id the game has of
+  those five kinds (every model type, so test dummies and pets too), sorted, and the kinds of enemy intent as
+  replies spell them in `intents[].type` (`Attack`, `DebuffStrong`...).
 
 ### Co-op: several seats in one process
 
