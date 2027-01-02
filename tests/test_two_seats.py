@@ -206,6 +206,24 @@ class TestCombat:
         assert chosen["seats_to_act"] == [0, 1]
         assert len(chosen["players"][1]["hand"]) == 7 - 2  # Survivor and the discarded card are gone
 
+    def test_each_seat_is_shown_the_damage_the_enemy_intends_for_it(self, game):
+        game.start_seats(PAIR, seed="two_seats")
+        game.send({"cmd": "set_player", "seat": 1, "potions": ["GHOST_IN_A_JAR"]})  # Intangible: all damage is 1
+        game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+        game.act("end_turn", seat=0)
+        attacking = game.act("end_turn", seat=1)
+        assert attacking["enemies"][0]["intents"] == [{"type": "Attack", "damage": 7}]
+
+        game.act("use_potion", seat=1, potion_index=0)
+
+        assert game.decision(0)["enemies"][0]["intents"] == [{"type": "Attack", "damage": 7}]
+        assert game.decision(1)["enemies"][0]["intents"] == [{"type": "Attack", "damage": 1}]
+
+        game.act("end_turn", seat=0)
+        after = game.act("end_turn", seat=1)
+
+        assert [p["hp"] for p in after["players"]] == [80 - 7, 70 - 1]
+
 
 class TestAllies:
     @pytest.fixture
