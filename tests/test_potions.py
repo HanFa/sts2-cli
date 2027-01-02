@@ -42,6 +42,17 @@ class TestOnePlayer:
         assert can_use(state["player"]) == {
             "POTION.FIRE_POTION": True, "POTION.FRUIT_JUICE": True, "POTION.FAIRY_IN_A_BOTTLE": False}
 
+    def test_a_potion_with_a_rule_of_its_own_follows_it(self, game):
+        # Foul Potion is for any time, but outside a fight only a merchant will take it.
+        game.start(character="Ironclad", seed="potions")
+        game.send({"cmd": "set_player", "potions": ["FOUL_POTION"]})
+
+        at_an_event = game.send({"cmd": "get_decision"})
+        in_a_fight = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+
+        assert can_use(at_an_event["player"]) == {"POTION.FOUL_POTION": False}
+        assert can_use(in_a_fight["player"]) == {"POTION.FOUL_POTION": True}
+
     def test_a_potion_for_fights_is_refused_outside_a_fight_and_kept(self, outside):
         refused = outside.act("use_potion", potion_index=0)
 
