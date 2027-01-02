@@ -2120,6 +2120,7 @@ public partial class RunSimulator
                 // Enemy powers
                 var ePowers = e.Powers?.Select(pw => new Dictionary<string, object?>
                 {
+                    ["id"] = pw.Id.ToString(),
                     ["name"] = _loc.Power(pw.Id.Entry),
                     ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
                     ["amount"] = pw.Amount,
@@ -2128,6 +2129,7 @@ public partial class RunSimulator
                 return new Dictionary<string, object?>
                 {
                     ["index"] = i,
+                    ["id"] = e.Monster?.Id.ToString(),
                     ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
                     ["hp"] = e.CurrentHp,
                     ["max_hp"] = e.MaxHp,
@@ -2141,6 +2143,7 @@ public partial class RunSimulator
         // Player powers/buffs
         var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
         {
+            ["id"] = pw.Id.ToString(),
             ["name"] = _loc.Power(pw.Id.Entry),
             ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
             ["amount"] = pw.Amount,
@@ -2264,6 +2267,7 @@ public partial class RunSimulator
                 ["cost"] = c.EnergyCost?.GetResolved() ?? 0,
                 ["type"] = c.Type.ToString(),
                 ["rarity"] = c.Rarity.ToString(),
+                ["upgraded"] = c.IsUpgraded,
                 ["can_play"] = c.CanPlay(out _, out _),
                 ["target_type"] = c.TargetType.ToString(),
                 ["stats"] = stats.Count > 0 ? stats : null,
@@ -2743,6 +2747,7 @@ public partial class RunSimulator
         var relics = inv.RelicEntries.Select((e, i) => new Dictionary<string, object?>
         {
             ["index"] = i,
+            ["id"] = e.Model?.Id.ToString(),
             ["name"] = _loc.Relic(e.Model?.Id.Entry ?? "?"),
             ["description"] = _loc.Bilingual("relics", (e.Model?.Id.Entry ?? "?") + ".description"),
             ["cost"] = e.Cost,
@@ -2752,6 +2757,7 @@ public partial class RunSimulator
         var potions = inv.PotionEntries.Select((e, i) => new Dictionary<string, object?>
         {
             ["index"] = i,
+            ["id"] = e.Model?.Id.ToString(),
             ["name"] = _loc.Potion(e.Model?.Id.Entry ?? "?"),
             ["description"] = _loc.Bilingual("potions", (e.Model?.Id.Entry ?? "?") + ".description"),
             ["cost"] = e.Cost,
@@ -3048,6 +3054,7 @@ public partial class RunSimulator
                 try { foreach (var dv in r.DynamicVars.Values) vars[dv.Name] = (int)dv.BaseValue; } catch { }
                 return new Dictionary<string, object?>
                 {
+                    ["id"] = r.Id.ToString(),
                     ["name"] = _loc.Relic(r.Id.Entry),
                     ["description"] = _loc.Bilingual("relics", r.Id.Entry + ".description"),
                     ["vars"] = vars.Count > 0 ? vars : null,
@@ -3061,6 +3068,7 @@ public partial class RunSimulator
                 return new Dictionary<string, object?>
                 {
                     ["index"] = i,
+                    ["id"] = p.Id.ToString(),
                     ["name"] = _loc.Potion(p.Id.Entry),
                     ["description"] = _loc.Bilingual("potions", p.Id.Entry + ".description"),
                     ["vars"] = pvars.Count > 0 ? pvars : null,
@@ -3133,6 +3141,27 @@ public partial class RunSimulator
         catch { }
 
         return ctx;
+    }
+
+    /// <summary>
+    /// Every id the game has for the kinds of thing replies give an id for (cards, relics, potions, monsters, powers),
+    /// and the kinds of enemy intent as replies spell them. Needs no run.
+    /// </summary>
+    public static Dictionary<string, object?> ListIds()
+    {
+        EnsureModelDbInitialized();
+        // From the model types themselves, not from ModelDb.AllCards, ModelDb.Monsters...: those lists are made for
+        // the game's own needs (ModelDb.Monsters is only the monsters of the encounters, without Osty or Byrdpip).
+        var kinds = new[] { typeof(CardModel), typeof(RelicModel), typeof(PotionModel), typeof(MonsterModel), typeof(PowerModel) };
+        var ids = AbstractModelSubtypes.All
+            .Where(type => kinds.Any(kind => type.IsSubclassOf(kind)))
+            .Select(type => ModelDb.GetId(type).ToString());
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "ids",
+            ["ids"] = ids.Distinct().OrderBy(id => id, StringComparer.Ordinal).ToList(),
+            ["intents"] = Enum.GetNames<MegaCrit.Sts2.Core.MonsterMoves.Intents.IntentType>().ToList(),
+        };
     }
 
     private static void EnsureModelDbInitialized()

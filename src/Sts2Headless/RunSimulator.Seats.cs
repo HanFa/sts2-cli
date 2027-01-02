@@ -313,6 +313,7 @@ public partial class RunSimulator
         var enemies = combat.Enemies?.Where(e => e != null && e.IsAlive).ToList() ?? new();
         var powers = player.Creature.Powers?.Select(pw => new Dictionary<string, object?>
         {
+            ["id"] = pw.Id.ToString(),
             ["name"] = _loc.Power(pw.Id.Entry),
             ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
             ["amount"] = pw.Amount,
@@ -1154,6 +1155,7 @@ public partial class RunSimulator
             ["relics"] = relics.CurrentRelics!.Select((relic, i) => new Dictionary<string, object?>
             {
                 ["index"] = i,
+                ["id"] = relic.Id.ToString(),
                 ["name"] = _loc.Relic(relic.Id.Entry),
                 ["description"] = _loc.Bilingual("relics", relic.Id.Entry + ".description"),
             }).ToList(),
