@@ -45,6 +45,8 @@ public partial class RunSimulator
         public Task? EventOptionTask;
         // The same for a rest site option.
         public Task? RestSiteOption;
+        // The same for something bought in a shop (a card removal asks which card, some relics ask on pickup).
+        public Task? Purchase;
 
         // Rewards of the fight just won.
         public List<Reward>? PendingRewards;
@@ -201,11 +203,11 @@ public partial class RunSimulator
             case "buy_card":
                 return WhyNotInShop(seat) ?? DoBuyCard(player, args);
             case "buy_relic":
-                return WhyNotInShop(seat) ?? DoBuyRelic(player, args);
+                return WhyNotInShop(seat) ?? SeatBuyRelic(seat, args);
             case "buy_potion":
                 return WhyNotInShop(seat) ?? DoBuyPotion(player, args);
             case "remove_card":
-                return WhyNotInShop(seat) ?? DoRemoveCard(player);
+                return WhyNotInShop(seat) ?? SeatRemoveCard(seat);
             case "pick_relic":
                 return SeatPickRelic(seat, args, skip: false);
             case "skip_relic":
@@ -377,6 +379,7 @@ public partial class RunSimulator
                 lock (seat.Offered) offered = seat.Offered.Count > 0;
                 var parked = HasPrompt(seat) || offered;
                 running |= StillRunning(ref seat.EventOptionTask, parked, $"The event option of seat {seat.Index}");
+                running |= StillRunning(ref seat.Purchase, parked, $"The purchase of seat {seat.Index}");
 
                 var rested = seat.RestSiteOption;
                 if (rested is { IsCompleted: true })
@@ -1093,7 +1096,37 @@ public partial class RunSimulator
     private Dictionary<string, object?>? WhyNotInShop(Seat seat)
     {
         if (_runState!.CurrentRoom is not MerchantRoom) return Error("Not in a shop");
-        return seat.DoneWithRoom ? Error($"Seat {seat.Index} has left the shop") : null;
+        if (seat.DoneWithRoom) return Error($"Seat {seat.Index} has left the shop");
+        // What the seat bought last is still asking it something.
+        return seat.Purchase != null || HasPrompt(seat) ? DetectSeatsDecision() : null;
+    }
+
+    private Dictionary<string, object?> SeatBuyRelic(Seat seat, Dictionary<string, object?>? args)
+    {
+        if (args == null || !args.ContainsKey("relic_index"))
+            return Error("buy_relic requires 'relic_index'");
+        var index = Convert.ToInt32(args["relic_index"]);
+        var stock = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(seat.Player);
+        if (index < 0 || index >= stock.RelicEntries.Count) return Error($"Invalid relic index {index}");
+        var entry = stock.RelicEntries[index];
+        if (!entry.IsStocked) return Error("Relic already purchased");
+        if (seat.Player.Gold < entry.Cost) return Error("Not enough gold");
+
+        Log($"Seat {seat.Index} buys relic {entry.Model!.GetType().Name} for {entry.Cost}g");
+        seat.Purchase = Track(Task.Run(() => entry.OnTryPurchaseUnsynchronized(stock, false)));
+        return DetectSeatsDecision();
+    }
+
+    private Dictionary<string, object?> SeatRemoveCard(Seat seat)
+    {
+        var stock = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(seat.Player);
+        var removal = stock.CardRemovalEntry;
+        if (removal == null || !removal.IsStocked) return Error("No card removal available");
+        if (seat.Player.Gold < removal.Cost) return Error("Not enough gold");
+
+        Log($"Seat {seat.Index} pays {removal.Cost}g to have a card removed");
+        seat.Purchase = Track(Task.Run(() => removal.OnTryPurchaseUnsynchronized(stock, false)));
+        return DetectSeatsDecision();
     }
 
     /// <summary>The seat has nothing more to do in this room. The party leaves once that is true of every seat.</summary>
