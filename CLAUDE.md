@@ -50,6 +50,9 @@ Expected: `Completed: 5/5` for every character.
 - Next to the (translated) name of a card, enemy, power, relic or potion a reply gives the game's id, so a program
   need not read the name: cards `CARD.*` (and `upgraded`), enemies `MONSTER.*`, powers `POWER.*`, relics `RELIC.*`,
   potions `POTION.*`. Orbs and Osty have no id in replies yet.
+- Every potion a reply lists has `can_use`: whether the player may use it right now (the game's rule for the
+  potion's "use" button: a potion for fights only in a fight, one that works by itself never, none once the
+  player is dead or has ended the turn). `use_potion` on a potion with `can_use: false` is refused; the potion stays.
 - `{"cmd":"list_ids"}` (no run needed) answers `{"type":"ids","ids":[...],"intents":[...]}`: every id the game has of
   those five kinds (every model type, so test dummies and pets too), sorted, and the kinds of enemy intent as
   replies spell them in `intents[].type` (`Attack`, `DebuffStrong`...).

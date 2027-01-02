@@ -1471,6 +1471,8 @@ public partial class RunSimulator
         if (idx < 0 || idx >= potionsList.Count) return Error($"Invalid potion index {idx}");
         var potion = potionsList[idx];
         if (potion == null) return Error($"No potion at index {idx}");
+        // The game would carry the action out without effect, and the potion would be lost for nothing.
+        if (!CanUseNow(player, potion)) return Error($"Potion {potion.Id.Entry} cannot be used now");
 
         // Determine target based on potion's TargetType first, then fall back to target_index
         Creature? target = null;
@@ -1546,6 +1548,26 @@ public partial class RunSimulator
         }
 
         return DetectDecisionPoint();
+    }
+
+    /// <summary>
+    /// Whether the player may use this potion right now: the game's own rule for the potion's "use" button
+    /// (NPotionPopup.RefreshButtons). Outside a fight only a potion for any time; a potion that works by
+    /// itself never. In a fight the host takes a potion only from a player who can still act, so one who is
+    /// dead or has ended the turn may use none (the game would still let such a player use one for any time).
+    /// </summary>
+    private static bool CanUseNow(Player player, PotionModel potion)
+    {
+        if (!player.CanUseOrRemovePotions || RunManager.Instance.IsPotionUseLocked) return false;
+        if (!potion.PassesCustomUsabilityCheck) return false;
+
+        var combat = CombatManager.Instance;
+        if (!combat.IsInProgress) return potion.Usage == MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        if (potion.Usage is not (MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime
+            or MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.CombatOnly)) return false;
+        var creature = player.Creature;
+        return creature.IsAlive && creature.CombatState?.CurrentSide == creature.Side
+            && !combat.PlayerActionsDisabled && !combat.IsPlayerReadyToEndTurn(player);
     }
 
     private Dictionary<string, object?> DoDiscardPotion(Player player, Dictionary<string, object?>? args)
@@ -3073,6 +3095,7 @@ public partial class RunSimulator
                     ["description"] = _loc.Bilingual("potions", p.Id.Entry + ".description"),
                     ["vars"] = pvars.Count > 0 ? pvars : null,
                     ["target_type"] = p.TargetType.ToString(),
+                    ["can_use"] = CanUseNow(player, p),
                 };
             }).Where(x => x != null).ToList(),
             ["deck_size"] = player.Deck?.Cards?.Count(c => c != null) ?? 0,
