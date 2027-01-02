@@ -119,8 +119,15 @@ class Program
                     cmd.TryGetProperty("character", out var ch) ? ch.GetString() ?? "Ironclad" : "Ironclad",
                     cmd.TryGetProperty("ascension", out var asc) ? asc.GetInt32() : 0,
                     cmd.TryGetProperty("seed", out var s) ? s.GetString() : null,
-                    cmd.TryGetProperty("lang", out var lang) ? lang.GetString() ?? "en" : "en"
+                    cmd.TryGetProperty("lang", out var lang) ? lang.GetString() ?? "en" : "en",
+                    // Co-op: one seat per character, all of them played through this process.
+                    cmd.TryGetProperty("characters", out var chars)
+                        ? chars.EnumerateArray().Select(c => c.GetString() ?? "").ToList()
+                        : null
                 );
+
+            case "get_decision":
+                return sim.GetDecision(SeatOf(cmd));
 
             case "action":
             {
@@ -185,7 +192,7 @@ class Program
                 if (cmd.TryGetProperty("cards", out var cardsArr))
                     foreach (var c in cardsArr.EnumerateArray())
                         cards.Add(c.GetString() ?? "");
-                return sim.SetDrawOrder(cards);
+                return sim.SetDrawOrder(cards, SeatOf(cmd));
             }
 
             case "write_continue_save":
@@ -231,6 +238,10 @@ class Program
                 return new Dictionary<string, object?> { ["type"] = "error", ["message"] = $"Unknown command: {cmdType}" };
         }
     }
+
+    /// <summary>The seat a command names, if any.</summary>
+    static int? SeatOf(JsonElement cmd) =>
+        cmd.TryGetProperty("seat", out var seat) && seat.ValueKind == JsonValueKind.Number ? seat.GetInt32() : null;
 
     static void WriteLine(Dictionary<string, object?> data)
     {

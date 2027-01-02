@@ -1,0 +1,166 @@
+"""Two players, called seats, in one co-op run, both driven through the JSON protocol."""
+
+import pytest
+
+from conftest import Game
+
+PAIR = ["Ironclad", "Silent"]
+
+
+@pytest.fixture
+def seats(game):
+    """A co-op run for Ironclad (seat 0) and Silent (seat 1), standing in its first fight."""
+    state = game.start_seats(PAIR, seed="two_seats")
+    assert state["type"] == "decision", state
+    state = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+    assert state["decision"] == "combat_play", state
+    return game
+
+
+def enemy_hp(state):
+    return [enemy["hp"] for enemy in state["enemies"]]
+
+
+def ids(cards):
+    return {card["id"] for card in cards}
+
+
+def first_card(state, name):
+    return next(card for card in state["hand"] if card["name"] == name)
+
+
+class TestStart:
+    def test_every_character_gets_a_seat(self, game):
+        state = game.start_seats(PAIR, seed="two_seats")
+
+        assert state["type"] == "decision", state
+        assert [p["name"] for p in state["players"]] == ["The Ironclad", "The Silent"]
+        assert [p["seat"] for p in state["players"]] == [0, 1]
+
+    def test_the_first_decision_is_for_the_first_seat_and_the_other_seat_has_one_too(self, game):
+        state = game.start_seats(PAIR, seed="two_seats")
+
+        assert state["decision"] == "event_choice"  # Neow, who offers each player their own blessing
+        assert state["seat"] == 0
+        assert state["seats_to_act"] == [0, 1]
+        assert state["player"]["name"] == "The Ironclad"
+
+    def test_an_unknown_character_is_refused(self, game):
+        state = game.start_seats(["Ironclad", "Nobody"], seed="two_seats")
+
+        assert state["type"] == "error"
+        assert "Nobody" in state["message"]
+
+    def test_a_single_seat_run_says_nothing_about_seats(self, game):
+        state = game.start(character="Silent", seed="two_seats")
+
+        assert state["decision"] == "event_choice"
+        assert "seat" not in state and "players" not in state and "seats_to_act" not in state
+
+
+class TestGetDecision:
+    def test_each_seat_is_shown_its_own_decision(self, seats):
+        first, second = seats.decision(0), seats.decision(1)
+
+        assert (first["seat"], second["seat"]) == (0, 1)
+        assert first["player"]["name"] == "The Ironclad"
+        assert second["player"]["name"] == "The Silent"
+        for shown in (first, second):  # each holds cards of its own deck, and the two decks share none
+            assert ids(shown["hand"]) <= ids(shown["player"]["deck"])
+        assert not ids(first["hand"]) & ids(second["hand"])
+
+    def test_asking_changes_nothing(self, seats):
+        before = seats.decision(1)
+        seats.decision(0)
+        after = seats.decision(1)
+
+        assert after == before
+
+    def test_a_seat_that_does_not_exist_is_refused(self, seats):
+        state = seats.decision(2)
+
+        assert state["type"] == "error"
+
+
+class TestCombat:
+    def test_enemies_have_more_hp_than_against_one_player(self, seats):
+        alone = Game()
+        try:
+            alone.start(character="Ironclad", seed="two_seats")
+            solo = alone.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+        finally:
+            alone.close()
+
+        together = seats.decision(0)
+
+        assert [e["name"] for e in together["enemies"]] == [e["name"] for e in solo["enemies"]]
+        assert together["enemies"][0]["max_hp"] > solo["enemies"][0]["max_hp"]
+
+    def test_every_player_is_shown_in_combat(self, seats):
+        state = seats.decision(0)
+
+        ironclad, silent = state["players"]
+        assert (ironclad["hp"], silent["hp"]) == (80, 70)
+        assert (ironclad["energy"], silent["energy"]) == (3, 3)
+        assert (len(ironclad["hand"]), len(silent["hand"])) == (5, 7)  # Ring of the Snake: two more on the first turn
+        assert ids(silent["hand"]) <= ids(silent["deck"])
+        assert (ironclad["ended_turn"], silent["ended_turn"]) == (False, False)
+
+    def test_the_second_seat_plays_a_card(self, seats):
+        before = seats.decision(1)
+        strike = first_card(before, "Strike")
+
+        after = seats.act("play_card", seat=1, card_index=strike["index"], target_index=0)
+
+        assert after["decision"] == "combat_play", after
+        assert after["seat"] == 1  # the seat that acted keeps the floor while it has something to decide
+        assert enemy_hp(after)[0] == enemy_hp(before)[0] - strike["stats"]["damage"]
+        assert after["energy"] == before["energy"] - strike["cost"]
+        assert len(after["hand"]) == len(before["hand"]) - 1
+        assert after["players"][0]["energy"] == 3  # the other player's energy is their own
+
+    def test_an_action_without_a_seat_is_for_the_seat_of_the_last_reply(self, seats):
+        shown = seats.decision(1)
+        strike = first_card(shown, "Strike")
+
+        after = seats.act("play_card", card_index=strike["index"], target_index=0)
+
+        assert after["seat"] == 1
+        assert len(after["hand"]) == len(shown["hand"]) - 1
+
+    def test_the_enemy_turn_waits_for_every_seat(self, seats):
+        before = seats.decision(0)
+
+        waiting = seats.act("end_turn", seat=0)
+
+        assert waiting["decision"] == "combat_play", waiting
+        assert waiting["seat"] == 1  # the first seat has nothing left to decide this turn
+        assert waiting["seats_to_act"] == [1]
+        assert waiting["round"] == before["round"]
+        assert [p["ended_turn"] for p in waiting["players"]] == [True, False]
+
+        after = seats.act("end_turn", seat=1)
+
+        assert after["decision"] == "combat_play", after
+        assert after["round"] == before["round"] + 1
+        assert after["seats_to_act"] == [0, 1]
+        assert [p["ended_turn"] for p in after["players"]] == [False, False]
+        assert [len(p["hand"]) for p in after["players"]] == [5, 5]
+
+    def test_the_enemy_acts_between_the_turns(self, seats):
+        before = seats.decision(0)
+        assert before["enemies"][0]["intents"][0]["type"] == "DebuffStrong"  # Shrinker Beetle opens with Shrink
+
+        seats.act("end_turn", seat=0)
+        after = seats.act("end_turn", seat=1)
+
+        powers = [[power["name"] for power in player["powers"] or []] for player in after["players"]]
+        assert powers == [["Shrink"], ["Shrink"]]
+
+    def test_a_seat_that_ended_its_turn_cannot_play_on(self, seats):
+        seats.act("end_turn", seat=0)
+
+        refused = seats.act("play_card", seat=0, card_index=0, target_index=0)
+
+        assert refused["type"] == "error"
+        assert "ended its turn" in refused["message"]
