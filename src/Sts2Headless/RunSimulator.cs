@@ -1286,6 +1286,8 @@ public partial class RunSimulator
         var entry = entries[idx];
         if (!entry.IsStocked) return Error("Relic already purchased");
         if (player.Gold < entry.Cost) return Error("Not enough gold");
+        // A purchase empties the shop entry, so what is said about it afterwards is read now.
+        var (relicName, cost) = (entry.Model.GetType().Name, entry.Cost);
 
         try
         {
@@ -1305,12 +1307,12 @@ public partial class RunSimulator
             }
             if (_cardSelector.HasPending || _cardSelector.HasPendingReward || _pendingBundles != null)
             {
-                Log($"Buy relic {entry.Model.GetType().Name}: yielded for pending selection");
+                Log($"Buy relic {relicName}: yielded for pending selection");
                 return DetectDecisionPoint();
             }
             if (!task.IsCompleted) task.Wait(2000);
             _syncCtx.Pump();
-            Log($"Bought relic: {entry.Model.GetType().Name} for {entry.Cost}g");
+            Log($"Bought relic: {relicName} for {cost}g");
         }
         catch (Exception ex) { return Error($"Buy relic failed: {ex.Message}"); }
 
@@ -1331,18 +1333,16 @@ public partial class RunSimulator
         var entry = entries[idx];
         if (!entry.IsStocked) return Error("Potion already purchased");
         if (player.Gold < entry.Cost) return Error("Not enough gold");
+        // A purchase empties the shop entry, so what is said about it afterwards is read now.
+        var (potionName, cost) = (entry.Model.GetType().Name, entry.Cost);
 
         try
         {
             entry.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player), false).GetAwaiter().GetResult();
             _syncCtx.Pump();
-            Log($"Bought potion: {entry.Model.GetType().Name} for {entry.Cost}g");
+            Log($"Bought potion: {potionName} for {cost}g");
         }
-        catch (Exception ex)
-        {
-            // Potion purchase sometimes NullRefs in headless (missing potion slot UI)
-            Log($"Buy potion failed: {ex.Message}");
-        }
+        catch (Exception ex) { return Error($"Buy potion failed: {ex.Message}"); }
 
         return DetectDecisionPoint();
     }

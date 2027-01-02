@@ -1,6 +1,8 @@
 """Tests for shop scenarios."""
 import pytest
 
+from conftest import Game
+
 
 class TestShopStructure:
     def test_shop_fields(self, game):
@@ -73,6 +75,44 @@ class TestShopBuy:
         if stocked:
             state = game.act("buy_card", card_index=stocked[0]["index"])
             assert state.get("type") == "error"
+
+    def test_buy_relic_answers_with_the_shop_and_the_relic_is_bought(self, game):
+        state = game.start(seed="shop_relic")
+        game.skip_neow(state)
+        game.set_player(gold=999)
+        state = game.enter_room("shop")
+        relic = state["relics"][0]
+        relics_before = [r["name"] for r in state["player"]["relics"]]
+
+        state = game.act("buy_relic", relic_index=relic["index"])
+
+        # The answer used to be an error, "Object reference not set...", although the relic was bought.
+        assert state.get("type") != "error", state.get("message")
+        assert state["decision"] == "shop"
+        assert state["player"]["gold"] == 999 - relic["cost"]
+        assert [r["name"] for r in state["player"]["relics"]] == relics_before + [relic["name"]]
+        assert state["relics"][relic["index"]]["is_stocked"] is False
+
+    def test_buy_potion_is_not_logged_as_a_failure(self, tmp_path):
+        log = tmp_path / "host.log"
+        with open(log, "w") as stderr:
+            game = Game(stderr=stderr)
+            try:
+                state = game.start(seed="shop_relic")
+                game.skip_neow(state)
+                game.set_player(gold=999)
+                state = game.enter_room("shop")
+                potion = state["potions"][0]
+                potions_before = [p["name"] for p in state["player"]["potions"]]
+
+                state = game.act("buy_potion", potion_index=potion["index"])
+            finally:
+                game.close()
+
+        assert state["decision"] == "shop"
+        assert state["player"]["gold"] == 999 - potion["cost"]
+        assert [p["name"] for p in state["player"]["potions"]] == potions_before + [potion["name"]]
+        assert [line for line in log.read_text().splitlines() if "Buy potion failed" in line] == []
 
     def test_leave_shop(self, game):
         state = game.start(seed="sb3")
