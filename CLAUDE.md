@@ -53,6 +53,7 @@ Expected: `Completed: 5/5` for every character.
 A run with several players ("seats") is started with `{"cmd":"start_run","characters":["Ironclad","Silent"],"seed":"s"}`.
 With `character` (one player) nothing below applies and replies are what they always were. Code: `RunSimulator.Seats.cs`,
 `SeatsNetService.cs`; tests: `tests/test_two_seats*.py`; a whole-run driver: `tests/seats_play.py`.
+The tests are for two seats; three seats work the same way and have been played through whole runs.
 
 - **Every reply is for one seat** and adds three keys: `seat` (whose decision this is), `seats_to_act` (every seat that
   has a decision now), `players` (one entry per seat: the usual player summary plus `seat`, `alive`, and in a fight
@@ -68,7 +69,7 @@ With `character` (one player) nothing below applies and replies are what they al
   (`undo_end_turn` takes it back before that). A seat that ended its turn, or is dead, is refused. While a seat has a
   card choice open in a fight, the other seats' fight actions are refused ("Seat k has a choice to make first").
 - **Targets among players**: `target_seat` for `AnyAlly` cards and `AnyPlayer`/`AnyAlly` potions. `AnyAlly` excludes
-  the user and is automatic with two seats; `AnyPlayer` defaults to the user.
+  the user and is automatic while only one other player is alive; `AnyPlayer` defaults to the user.
 - **Events**: each seat answers its own copy (`choose_option`). A shared event has `shared: true` and `votes`; it
   goes on once every seat has voted, with an option the game draws among the votes, applied to every player.
 - **Rewards**: after a fight each seat gets its own `card_reward`; gold, potions and relics are taken for it.

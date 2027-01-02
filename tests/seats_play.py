@@ -3,7 +3,7 @@
 Every reply of a co-op run is for one seat; the policy answers for that seat. It is not a good
 player: it is there to walk through every kind of decision the protocol has.
 
-Run it by hand for a batch:  python tests/seats_play.py 4 Ironclad Silent [--sturdy] [--log DIR]
+Run it by hand for a batch:  python tests/seats_play.py 4 Ironclad Silent [--sturdy] [--bold] [--log DIR]
 """
 
 import contextlib
@@ -36,8 +36,11 @@ def deadline(game, seconds):
         timer.cancel()
 
 
-def choose(state, rng):
-    """The action the policy takes for the seat the reply is for: (action, args)."""
+def choose(state, rng, bold=False):
+    """The action the policy takes for the seat the reply is for: (action, args).
+
+    bold: also drink and throw potions in a fight, and have cards removed in shops.
+    """
     decision = state["decision"]
     seat = {"seat": state["seat"]}
     # With more than two seats, what is aimed at another player must say at which.
@@ -49,6 +52,15 @@ def choose(state, rng):
 
     if decision == "combat_play":
         enemies = state["enemies"]  # none while a boss changes form
+        potions = state["player"]["potions"]
+        if bold and potions and rng.random() < 0.15:
+            potion = rng.choice(potions)
+            args = {**seat, "potion_index": potion["index"]}
+            if potion.get("target_type") == "AnyEnemy" and enemies:
+                args["target_index"] = rng.choice(enemies)["index"]
+            if potion.get("target_type") in ("AnyPlayer", "AnyAlly") and others and (len(others) > 1 or rng.random() < 0.5):
+                args["target_seat"] = rng.choice(others)
+            return "use_potion", args
         playable = [c for c in state["hand"] if c.get("can_play") and c.get("cost", 0) <= state["energy"]
                     and (enemies or c.get("target_type") != "AnyEnemy")]
         if not playable:
@@ -96,6 +108,8 @@ def choose(state, rng):
 
     if decision == "shop":
         gold = state["player"]["gold"]
+        if bold and (state.get("card_removal_cost") or gold + 1) <= gold and rng.random() < 0.3:
+            return "remove_card", seat
         for kind, action, key in (("relics", "buy_relic", "relic_index"), ("cards", "buy_card", "card_index"),
                                   ("potions", "buy_potion", "potion_index")):
             stocked = [e for e in state[kind] if e.get("is_stocked") and e["cost"] <= gold]
@@ -114,10 +128,11 @@ def choose(state, rng):
     raise RuntimeError(f"Unsupported decision: {decision!r}")
 
 
-def play(game, characters, seed, sturdy=False, max_steps=6000, policy_seed=None, on_step=None):
+def play(game, characters, seed, sturdy=False, bold=False, max_steps=6000, policy_seed=None, on_step=None):
     """Play one co-op run to its end. Returns a summary; raises when the host errs or the run stalls.
 
     sturdy: give every player so many hit points that the party lives through all three acts.
+    bold: see choose. What the host refuses of it is listed under "refused".
     """
     rng = random.Random(policy_seed if policy_seed is not None else seed)
     state = game.start_seats(characters, seed=seed)
@@ -126,7 +141,7 @@ def play(game, characters, seed, sturdy=False, max_steps=6000, policy_seed=None,
             game.send({"cmd": "set_player", "seat": seat, "hp": 9999, "max_hp": 9999})
         state = game.decision(state["seat"])
 
-    seen, trace, same = set(), [], 0
+    seen, trace, refused, same = set(), [], [], 0
     last_key = None
     for step in range(max_steps):
         if state.get("type") != "decision":
@@ -135,7 +150,7 @@ def play(game, characters, seed, sturdy=False, max_steps=6000, policy_seed=None,
         seen.add(decision)
         if decision == "game_over":
             return {"victory": state["victory"], "steps": step, "act": state["act"], "floor": state["floor"],
-                    "decisions": sorted(seen), "trace": trace}
+                    "decisions": sorted(seen), "trace": trace, "refused": refused}
 
         key = digest({k: v for k, v in state.items() if k != "context"})
         same = same + 1 if key == last_key else 0
@@ -143,21 +158,26 @@ def play(game, characters, seed, sturdy=False, max_steps=6000, policy_seed=None,
         if same > 20:
             raise RuntimeError(f"step {step}: stuck at {decision} for seat {state['seat']}: {json.dumps(state)[:600]}")
 
-        action, args = choose(state, rng)
+        action, args = choose(state, rng, bold)
         if on_step:
             on_step(step, state, action, args)
         with deadline(game, 60):
             state = game.act(action, **args)
         trace.append((action, json.dumps(args, sort_keys=True), digest(state)))
         # A refused purchase (potion slots full, ...) must not loop: the policy then leaves.
-        if state.get("type") == "error" and action.startswith("buy_"):
+        if state.get("type") == "error" and action in ("buy_card", "buy_relic", "buy_potion", "remove_card"):
+            refused.append((action, state["message"]))
             state = game.act("leave_room", seat=args["seat"])
+        # Nor must a potion that cannot be used now: it is thrown away.
+        elif state.get("type") == "error" and action == "use_potion":
+            refused.append((action, state["message"]))
+            state = game.act("discard_potion", seat=args["seat"], potion_index=args["potion_index"])
     raise RuntimeError(f"no end after {max_steps} steps")
 
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    sturdy = "--sturdy" in sys.argv
+    sturdy, bold = "--sturdy" in sys.argv, "--bold" in sys.argv
     log_dir = sys.argv[sys.argv.index("--log") + 1] if "--log" in sys.argv else None
     if log_dir:
         args.remove(log_dir)
@@ -168,10 +188,12 @@ def main():
         log = open(os.path.join(log_dir, f"{seed}.log"), "w") if log_dir else None
         game = Game(stderr=log) if log else Game()
         try:
-            result = play(game, characters, seed, sturdy=sturdy)
+            result = play(game, characters, seed, sturdy=sturdy, bold=bold)
             completed += 1
             print(f"{seed}: {'VICTORY' if result['victory'] else 'DEFEAT'} act {result['act']} floor {result['floor']} "
                   f"in {result['steps']} steps; decisions: {', '.join(result['decisions'])}", flush=True)
+            for action, message in sorted(set(result["refused"])):
+                print(f"    refused {action}: {message}", flush=True)
         except Exception as error:  # a batch reports every run
             print(f"{seed}: FAILED {error}", flush=True)
         finally:

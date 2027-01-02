@@ -296,3 +296,40 @@ class TestCharacters:
         assert [p["name"] for p in state["players"]] == ["The Regent", "The Regent"]
         assert [p["stars"] for p in state["players"]] == [3, 3]
         assert state["seats_to_act"] == [0, 1]
+
+
+class TestThreeSeats:
+    @pytest.fixture
+    def trio(self, game):
+        state = game.start_seats(["Ironclad", "Silent", "Defect"], seed="three_seats")
+        assert state["seats_to_act"] == [0, 1, 2], state
+        return game
+
+    def test_the_enemy_turn_waits_for_all_three(self, trio):
+        trio.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+        trio.act("end_turn", seat=2)
+
+        waiting = trio.act("end_turn", seat=0)
+
+        assert waiting["decision"] == "combat_play", waiting
+        assert (waiting["seat"], waiting["seats_to_act"], waiting["round"]) == (1, [1], 1)
+
+        after = trio.act("end_turn", seat=1)
+
+        assert (after["round"], after["seats_to_act"]) == (2, [0, 1, 2])
+
+    def test_with_two_other_players_the_one_to_mend_must_be_named(self, trio):
+        for seat in range(3):
+            trio.send({"cmd": "set_player", "seat": seat, "hp": 20})
+        state = trio.enter_room("rest_site")
+        mend = next(o["index"] for o in state["options"] if o["option_id"] == "MEND")
+
+        refused = trio.act("choose_option", seat=0, option_index=mend)
+
+        assert refused["type"] == "error" and "target_seat" in refused["message"]
+
+        after = trio.act("choose_option", seat=0, option_index=mend, target_seat=2)
+
+        hp = [p["hp"] for p in after["players"]]
+        assert hp[:2] == [20, 20] and hp[2] > 20
+        assert after["seats_to_act"] == [1, 2]
