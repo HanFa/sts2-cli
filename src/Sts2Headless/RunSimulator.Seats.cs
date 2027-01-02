@@ -294,11 +294,7 @@ public partial class RunSimulator
     {
         if (_summaries == null) return DescribePlayer(player);
         if (!_summaries.TryGetValue(player, out var summary))
-        {
             _summaries[player] = summary = DescribePlayer(player);
-            // BUG-005 again: the engine gives a dead player their hit points back.
-            if (player.Creature.IsDead) summary["hp"] = 0;
-        }
         return new Dictionary<string, object?>(summary);
     }
 
@@ -550,13 +546,13 @@ public partial class RunSimulator
 
     private void LeaveRoom(AbstractRoom room)
     {
-        // The game lets the party out of a shop or a rest site once every player's client has said it is leaving.
+        // The game lets the party out of a rest site once every player's client has said it is done there.
         // It says so itself for the local player only.
-        var here = RunManager.Instance.RunLocationTargetedBuffer.CurrentLocation;
-        foreach (var seat in _seats!.Skip(1))
+        if (room is RestSiteRoom)
         {
-            if (room is RestSiteRoom) _net!.Receive(new RestSiteSkippedMessage { Location = here }, seat.Player.NetId);
-            if (room is MerchantRoom) _net!.Receive(new ExitingMerchantRoomMessage { Location = here }, seat.Player.NetId);
+            var here = RunManager.Instance.RunLocationTargetedBuffer.CurrentLocation;
+            foreach (var seat in _seats!.Skip(1))
+                _net!.Receive(new RestSiteSkippedMessage { Location = here }, seat.Player.NetId);
         }
         ResetSeatsForRoom();
         ForceToMap();
