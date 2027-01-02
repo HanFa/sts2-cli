@@ -79,8 +79,9 @@ public partial class RunSimulator
     // Every seat of a co-op run, in player order. Null in a single-player run.
     private Seat[]? _seats;
     private SeatsNetService? _net;
-    // Game code that concerns the whole party and may stop to ask any player something:
-    // a shared event's option, the treasure chest's rewards.
+    // The last vote on a shared event, which makes the game start the drawn option for every player in turn.
+    private Task? _sharedVote;
+    // The treasure chest's rewards for the whole party.
     private Task? _partyTask;
     private bool _treasureOpened;
     private List<Dictionary<string, object?>>? _treasureResult;
@@ -352,6 +353,10 @@ public partial class RunSimulator
 
     /// <summary>
     /// Let what the last command started run until it has ended or waits for a player's answer.
+    ///
+    /// Game code started for a player runs on other threads, and the game is not written for two of its
+    /// threads to work at once. So this returns only when each player's code has ended or is parked on
+    /// something that player must answer: another seat having a prompt open is no reason to stop waiting.
     /// </summary>
     private void Settle()
     {
@@ -360,13 +365,18 @@ public partial class RunSimulator
         {
             _syncCtx.Pump();
             WaitForActionExecutor();
-            if (TakeOfferedRewards()) continue;
+            AdoptSharedEventOptions();
 
-            var running = StillRunning(ref _partyTask, _seats!.Any(HasPrompt), "A choice of the party");
+            // A card reward of the first seat is the one prompt that holds its thread instead of releasing it.
+            var held = _seats!.Any(seat => seat.Selector.HasPendingReward);
+            var running = StillRunning(ref _sharedVote, held, "The vote on the shared event");
+            running |= StillRunning(ref _partyTask, _seats.Any(HasPrompt), "Opening the treasure chest");
             foreach (var seat in _seats)
             {
-                var prompted = HasPrompt(seat);
-                running |= StillRunning(ref seat.EventOptionTask, prompted, $"The event option of seat {seat.Index}");
+                bool offered;
+                lock (seat.Offered) offered = seat.Offered.Count > 0;
+                var parked = HasPrompt(seat) || offered;
+                running |= StillRunning(ref seat.EventOptionTask, parked, $"The event option of seat {seat.Index}");
 
                 var rested = seat.RestSiteOption;
                 if (rested is { IsCompleted: true })
@@ -379,11 +389,12 @@ public partial class RunSimulator
                     if (rested is not Task<bool> { IsCompletedSuccessfully: true, Result: false })
                         seat.DoneWithRoom = true;
                 }
-                else if (rested != null && !prompted) running = true;
+                else if (rested != null && !parked) running = true;
             }
 
             if (!running)
             {
+                // Only now, with every thread of the game at rest, take rewards on the players' behalf.
                 if (TakeOfferedRewards()) continue;
                 foreach (var seat in _seats)
                     if (seat.PendingCardReward == null && seat.MoreCardRewards.Count > 0)
@@ -394,6 +405,23 @@ public partial class RunSimulator
             if (Environment.TickCount64 >= deadline)
                 throw new TimeoutException("A choice did not finish or reach the next prompt within 3 seconds");
             Thread.Sleep(1);
+        }
+    }
+
+    /// <summary>
+    /// The option of a shared event runs once per player, each run started by the game. Follow each as the
+    /// event option of that player's seat.
+    /// </summary>
+    private void AdoptSharedEventOptions()
+    {
+        if (_runState!.CurrentRoom is not EventRoom || _sharedVote is { IsCompleted: false }) return;
+        if (GetField(RunManager.Instance.EventSynchronizer, "_playerEvents") is not System.Collections.IList events) return;
+        foreach (var seat in _seats!)
+        {
+            var slot = _runState.GetPlayerSlotIndex(seat.Player);
+            if (seat.EventOptionTask != null || slot < 0 || slot >= events.Count || events[slot] is not { } state) continue;
+            if (state.GetType().GetField("lastOptionTask")?.GetValue(state) is Task { IsCompleted: false } option)
+                seat.EventOptionTask = option;
         }
     }
 
@@ -442,7 +470,7 @@ public partial class RunSimulator
 
             case EventRoom:
             {
-                if (seat.DoneWithRoom || _partyTask != null) return null;
+                if (seat.DoneWithRoom || _sharedVote != null || seat.EventOptionTask != null) return null;
                 var sync = RunManager.Instance.EventSynchronizer;
                 var ev = EventOf(player);
                 if (ev == null || ev.IsFinished || ev.CurrentOptions == null || ev.CurrentOptions.Count == 0) return null;
@@ -509,12 +537,24 @@ public partial class RunSimulator
                 return LeaveTreasure(treasureRoom);
 
             default:
-                return Error("Every seat has voted for a map node but the party has not moved.");
+            {
+                var votes = RunManager.Instance.MapSelectionSynchronizer;
+                var voted = string.Join(", ", _seats!.Select(seat => votes.GetVote(seat.Player) is { } vote ? Describe(vote.coord) : "none"));
+                return Error($"No seat has anything to decide in {room?.GetType().Name ?? "no room"} at {Describe(_runState.CurrentMapCoord)} (map votes: {voted}).");
+            }
         }
     }
 
     private void LeaveRoom(AbstractRoom room)
     {
+        // The game lets the party out of a shop or a rest site once every player's client has said it is leaving.
+        // It says so itself for the local player only.
+        var here = RunManager.Instance.RunLocationTargetedBuffer.CurrentLocation;
+        foreach (var seat in _seats!.Skip(1))
+        {
+            if (room is RestSiteRoom) _net!.Receive(new RestSiteSkippedMessage { Location = here }, seat.Player.NetId);
+            if (room is MerchantRoom) _net!.Receive(new ExitingMerchantRoomMessage { Location = here }, seat.Player.NetId);
+        }
         ResetSeatsForRoom();
         ForceToMap();
         _syncCtx.Pump();
@@ -806,7 +846,11 @@ public partial class RunSimulator
 
                 if (sets.IsRewardsSetCompleted(set))
                 {
+                    // The game closes a set itself once its last reward is taken: nothing of it is open any more.
                     lock (seat.Offered) seat.Offered.Remove(set);
+                    seat.OfferedInFlight = null;
+                    seat.OfferedCardReward = null;
+                    seat.OfferedChoiceId = null;
                     progressed = true;
                     continue;
                 }
@@ -957,7 +1001,7 @@ public partial class RunSimulator
             return DetectSeatsDecision();
 
         // A stale choice must not start another option while the last one still runs or waits for an answer.
-        if (seat.EventOptionTask != null || _partyTask != null || HasPrompt(seat) || seat.DoneWithRoom)
+        if (seat.EventOptionTask != null || _sharedVote != null || HasPrompt(seat) || seat.DoneWithRoom)
             return DetectSeatsDecision();
         var ev = EventOf(player);
         if (ev == null || ev.IsFinished)
@@ -981,12 +1025,9 @@ public partial class RunSimulator
         if (!last)
             vote.Invoke(sync, new object[] { player, (uint)optionIndex, page });
         else
-            // The last vote makes the game draw an option and apply it to every player, which may stop to ask any of them something.
-            _partyTask = Track(Task.Run(async () =>
-            {
-                vote.Invoke(sync, new object[] { player, (uint)optionIndex, page });
-                await sync.AwaitPendingOptionTasks();
-            }));
+            // The last vote makes the game draw an option and start it for every player. Off the main thread,
+            // because the first seat's run of it may hold its thread on a card reward.
+            _sharedVote = Track(Task.Run(() => vote.Invoke(sync, new object[] { player, (uint)optionIndex, page })));
         return DetectSeatsDecision();
     }
 
@@ -1159,8 +1200,9 @@ public partial class RunSimulator
         _partyTask = Track(Task.Run(async () =>
         {
             await treasureRoom.DoNormalRewards();
+            var here = RunManager.Instance.RunLocationTargetedBuffer.CurrentLocation;
             foreach (var seat in _seats!.Skip(1))
-                _net!.Receive(new TreasureChestOpenedMessage(), seat.Player.NetId);
+                _net!.Receive(new TreasureChestOpenedMessage { Location = here }, seat.Player.NetId);
             await treasureRoom.DoExtraRewardsIfNeeded();
         }));
         return null;
