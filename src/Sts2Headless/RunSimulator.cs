@@ -13,6 +13,7 @@ using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Merchant;
@@ -206,7 +207,7 @@ internal class LocLookup
 /// through map navigation, combat, events, rest sites, shops, and act transitions.
 /// Drives the engine forward until it hits a "decision point" requiring external input.
 /// </summary>
-public class RunSimulator
+public partial class RunSimulator
 {
     private static int? _expectedSaveSchemaVersion;
     private static bool _expectedSaveSchemaVersionReady;
@@ -218,55 +219,72 @@ public class RunSimulator
     private readonly ManualResetEventSlim _turnStarted = new(false);
     private readonly ManualResetEventSlim _combatEnded = new(false);
     private static readonly LocLookup _loc = new();
-    // Event choices run outside ActionExecutor and may pause for external selections.
-    // Keep their task until the whole continuation finishes, not just the first prompt.
-    private Task? _pendingEventOptionTask;
     private bool _combatTurnTimedOut;
 
+    // What one player is in the middle of lives on that player's seat (see RunSimulator.Seats.cs).
+    // A single-player run has one seat. In a co-op run, _seat is the seat the current command acts for,
+    // so the names below always mean "of the player being served right now".
+    private Seat _seat = new();
+    // Event choices run outside ActionExecutor and may pause for external selections.
+    // Keep their task until the whole continuation finishes, not just the first prompt.
+    private Task? _pendingEventOptionTask { get => _seat.EventOptionTask; set => _seat.EventOptionTask = value; }
     // Pending rewards for card selection (populated after combat, before proceeding)
-    private List<Reward>? _pendingRewards;
-    private CardReward? _pendingCardReward;
-    private bool _rewardsProcessed;
-    private int _goldBeforeCombat;
-    private int _lastKnownHp;
-    private readonly HeadlessCardSelector _cardSelector = new();
+    private List<Reward>? _pendingRewards { get => _seat.PendingRewards; set => _seat.PendingRewards = value; }
+    private CardReward? _pendingCardReward { get => _seat.PendingCardReward; set => _seat.PendingCardReward = value; }
+    private bool _rewardsProcessed { get => _seat.RewardsProcessed; set => _seat.RewardsProcessed = value; }
+    private int _goldBeforeCombat { get => _seat.GoldBeforeCombat; set => _seat.GoldBeforeCombat = value; }
+    private int _lastKnownHp { get => _seat.LastKnownHp; set => _seat.LastKnownHp = value; }
+    private HeadlessCardSelector _cardSelector => _seat.Selector;
     // Pending bundle selection (Scroll Boxes: pick 1 of N packs)
-    private IReadOnlyList<IReadOnlyList<CardModel>>? _pendingBundles;
-    private TaskCompletionSource<IEnumerable<CardModel>>? _pendingBundleTcs;
+    private IReadOnlyList<IReadOnlyList<CardModel>>? _pendingBundles { get => _seat.PendingBundles; set => _seat.PendingBundles = value; }
+    private TaskCompletionSource<IEnumerable<CardModel>>? _pendingBundleTcs { get => _seat.PendingBundleTcs; set => _seat.PendingBundleTcs = value; }
+    // The option last chosen at a rest site. It runs in the background because SMITH pauses on a card selection.
+    private Task? _restSiteOption { get => _seat.RestSiteOption; set => _seat.RestSiteOption = value; }
     // Game code started off the main thread because it may park on a player prompt.
     private readonly List<Task> _backgroundTasks = new();
-    // The option last chosen at a rest site. It runs in the background because SMITH pauses on a card selection.
-    private Task? _restSiteOption;
     // Handlers this run hooked onto the process-wide CombatManager; CleanUp unhooks them.
     private Action<CombatState>? _onTurnStarted;
     private Action<CombatRoom>? _onCombatEnded;
 
-    public Dictionary<string, object?> StartRun(string character, int ascension = 0, string? seed = null, string lang = "en")
+    /// <summary>
+    /// Start a run. With several <paramref name="characters"/> it is a co-op run, one seat per character,
+    /// every seat played through this process; otherwise a single-player run for <paramref name="character"/>.
+    /// </summary>
+    public Dictionary<string, object?> StartRun(string character, int ascension = 0, string? seed = null, string lang = "en",
+        IReadOnlyList<string>? characters = null)
     {
         try
         {
             _loc.Lang = lang;
             EnsureModelDbInitialized();
 
-            var player = CreatePlayer(character);
-            if (player == null)
-                return Error($"Unknown character: {character}");
+            var names = characters is { Count: > 0 } ? characters : new[] { character };
+            var players = new List<Player>();
+            foreach (var name in names)
+            {
+                var player = CreatePlayer(name, SeatsNetService.NetIdOfSeat(players.Count));
+                if (player == null)
+                    return Error($"Unknown character: {name}");
+                players.Add(player);
+            }
+            var coop = players.Count > 1;
 
             var seedStr = seed ?? "headless_" + DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             Log($"Creating RunState with seed={seedStr}");
 
             // Use CreateForTest which properly handles mutable copies internally
             _runState = RunState.CreateForTest(
-                players: new[] { player },
+                players: players,
                 ascensionLevel: ascension,
                 seed: seedStr
             );
             _combatTurnTimedOut = false;
 
             // Set up RunManager with test mode
-            var netService = new NetSingleplayerGameService();
+            INetGameService netService = coop ? new SeatsNetService() : new NetSingleplayerGameService();
             RunManager.Instance.SetUpTest(_runState, netService);
             LocalContext.NetId = netService.NetId;
+            SeatPlayers(netService as SeatsNetService);
 
             // Force Neow event (blessing selection at start)
             _runState.ExtraFields.StartedWithNeow = true;
@@ -326,7 +344,9 @@ public class RunSimulator
         try
         {
             if (_runState == null) return Error("No run in progress");
-            var player = _runState.Players[0];
+            int? seatIndex = args.TryGetValue("seat", out var seatEl) ? seatEl.GetInt32() : null;
+            var player = PlayerOfSeat(seatIndex);
+            if (player == null) return Error($"No seat {seatIndex}");
 
             if (args.TryGetValue("hp", out var hpEl) && player.Creature != null)
                 SetField(player.Creature, "_currentHp", hpEl.GetInt32());
@@ -454,6 +474,7 @@ public class RunSimulator
                     return Error($"Unknown room type: {roomType}");
             }
 
+            if (_seats != null) ResetSeatsForRoom();
             RunManager.Instance.EnterRoom(room).GetAwaiter().GetResult();
             _syncCtx.Pump();
             WaitForActionExecutor();
@@ -462,12 +483,13 @@ public class RunSimulator
         catch (Exception ex) { return ErrorWithTrace("EnterRoom failed", ex); }
     }
 
-    public Dictionary<string, object?> SetDrawOrder(List<string> cardIds)
+    public Dictionary<string, object?> SetDrawOrder(List<string> cardIds, int? seatIndex = null)
     {
         try
         {
             if (_runState == null) return Error("No run in progress");
-            var player = _runState.Players[0];
+            var player = PlayerOfSeat(seatIndex);
+            if (player == null) return Error($"No seat {seatIndex}");
             var pcs = player.PlayerCombatState;
             if (pcs?.DrawPile == null) return Error("Not in combat");
 
@@ -532,6 +554,7 @@ public class RunSimulator
             var netService = new NetSingleplayerGameService();
             RunManager.Instance.SetUpSavedSingleplayer(_runState, save).GetAwaiter().GetResult();
             LocalContext.NetId = netService.NetId;
+            SeatPlayers(null);
 
             HookCombatEvents();
             RegisterCardSelector();
@@ -877,6 +900,9 @@ public class RunSimulator
             if (_runState == null)
                 return Error("No run in progress");
 
+            if (_seats != null)
+                return ExecuteSeatAction(action, args);
+
             var player = _runState.Players[0];
 
             if (_combatTurnTimedOut)
@@ -1019,6 +1045,12 @@ public class RunSimulator
                                  $"'target_index' is required when multiple enemies are alive ({alive.Count}).");
             }
         }
+        // Co-op: a card for another player (AnyAlly) is aimed with 'target_seat'.
+        else if (cardTargetType == TargetType.AnyAlly && _seats != null)
+        {
+            if (!TryAimAtPlayer(player, $"Card {card.Id.Entry}", cardTargetType, args, out target, out var aimError))
+                return aimError!;
+        }
         // All other target types (None, All, etc.) → leave target as null
 
         // Check if card can be played
@@ -1053,9 +1085,11 @@ public class RunSimulator
     // STS2 build 23372702 removed CombatManager.IsPlayPhase (global) in favor of a
     // per-player PlayerCombatState.Phase. Headless is single-player, so the local
     // player (Players[0]) being in the Play phase is the equivalent signal.
+    // In a co-op run it answers for the seat being served.
     private bool IsPlayPhase()
     {
-        var p = (_runState != null && _runState.Players.Count > 0) ? _runState.Players[0] : null;
+        var p = _seats != null ? _seat.Player
+            : (_runState != null && _runState.Players.Count > 0) ? _runState.Players[0] : null;
         return p?.PlayerCombatState?.Phase == MegaCrit.Sts2.Core.Combat.PlayerTurnPhase.Play;
     }
 
@@ -1203,9 +1237,11 @@ public class RunSimulator
     private void RegisterCardSelector()
     {
         var stack = RunManager.Instance.CardSelectorStack;
-        if (stack.LocalSelector == null) stack.UseLocalSelector(_cardSelector);
-        var player = _runState!.Players[0];
-        if (stack.GetSelector(player) == null) stack.UseSelector(player, _cardSelector);
+        var first = _seats?[0] ?? _seat;
+        if (stack.LocalSelector == null) stack.UseLocalSelector(first.Selector);
+        // Each player answers their own prompts.
+        foreach (var seat in _seats ?? new[] { _seat })
+            if (stack.GetSelector(seat.Player) == null) stack.UseSelector(seat.Player, seat.Selector);
     }
 
     private Dictionary<string, object?> DoBuyCard(Player player, Dictionary<string, object?>? args)
@@ -1216,8 +1252,8 @@ public class RunSimulator
             return Error("buy_card requires 'card_index'");
 
         var idx = Convert.ToInt32(args["card_index"]);
-        var allEntries = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().CharacterCardEntries
-            .Concat(RunManager.Instance.MerchantSynchronizer.GetLocalInventory().ColorlessCardEntries).ToList();
+        var allEntries = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player).CharacterCardEntries
+            .Concat(RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player).ColorlessCardEntries).ToList();
         if (idx < 0 || idx >= allEntries.Count)
             return Error($"Invalid card index {idx}");
 
@@ -1227,7 +1263,7 @@ public class RunSimulator
 
         try
         {
-            entry.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false).GetAwaiter().GetResult();
+            entry.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player), false).GetAwaiter().GetResult();
             _syncCtx.Pump();
             Log($"Bought card: {entry.CreationResult?.Card?.GetType().Name ?? "?"} for {entry.Cost}g");
         }
@@ -1244,7 +1280,7 @@ public class RunSimulator
             return Error("buy_relic requires 'relic_index'");
 
         var idx = Convert.ToInt32(args["relic_index"]);
-        var entries = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().RelicEntries;
+        var entries = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player).RelicEntries;
         if (idx < 0 || idx >= entries.Count) return Error($"Invalid relic index {idx}");
 
         var entry = entries[idx];
@@ -1257,7 +1293,7 @@ public class RunSimulator
             // Adroit, #80). Run the purchase on a background task and yield as soon as a
             // pending selection appears so the caller can resolve it; the background task
             // continues once the selector's TCS is fed by select_cards.
-            var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
+            var inv = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player);
             var task = Track(Task.Run(() => entry.OnTryPurchaseUnsynchronized(inv, false)));
             for (int i = 0; i < 100; i++)
             {
@@ -1289,7 +1325,7 @@ public class RunSimulator
             return Error("buy_potion requires 'potion_index'");
 
         var idx = Convert.ToInt32(args["potion_index"]);
-        var entries = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().PotionEntries;
+        var entries = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player).PotionEntries;
         if (idx < 0 || idx >= entries.Count) return Error($"Invalid potion index {idx}");
 
         var entry = entries[idx];
@@ -1298,7 +1334,7 @@ public class RunSimulator
 
         try
         {
-            entry.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false).GetAwaiter().GetResult();
+            entry.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player), false).GetAwaiter().GetResult();
             _syncCtx.Pump();
             Log($"Bought potion: {entry.Model.GetType().Name} for {entry.Cost}g");
         }
@@ -1316,14 +1352,14 @@ public class RunSimulator
         if (_runState?.CurrentRoom is not MerchantRoom merchantRoom)
             return Error("Not in a shop");
 
-        var removal = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().CardRemovalEntry;
+        var removal = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player).CardRemovalEntry;
         if (removal == null) return Error("No card removal available");
         if (player.Gold < removal.Cost) return Error("Not enough gold");
 
         try
         {
             // Run on background thread so card selection can pause (same pattern as event options)
-            var task = Track(Task.Run(() => removal.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), false)));
+            var task = Track(Task.Run(() => removal.OnTryPurchaseUnsynchronized(RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player), false)));
             for (int i = 0; i < 100; i++)
             {
                 _syncCtx.Pump();
@@ -1385,6 +1421,10 @@ public class RunSimulator
         _cardSelector.ResolvePendingByIndices(indices);
         _syncCtx.Pump();
         WaitForActionExecutor();
+
+        // In a co-op run the party leaves a room together, once every seat is done with it.
+        if (_seats != null)
+            return DetectDecisionPoint();
 
         // Rest-site SMITH: the option was paused on this card selection and completes the upgrade now.
         if (_runState?.CurrentRoom is RestSiteRoom)
@@ -1467,6 +1507,12 @@ public class RunSimulator
                     return Error($"Potion {potion.Id.Entry} targets a single enemy (AnyEnemy); " +
                                  $"'target_index' is required when multiple enemies are alive ({alive.Count}).");
             }
+        }
+        // Co-op: a potion for a player (AnyPlayer, AnyAlly) is aimed with 'target_seat'.
+        else if (potionTargetType is TargetType.AnyPlayer or TargetType.AnyAlly && _seats != null)
+        {
+            if (!TryAimAtPlayer(player, $"Potion {potion.Id.Entry}", potionTargetType, args, out target, out var aimError))
+                return aimError!;
         }
         // All other target types (None, All, etc.) → leave target as null
 
@@ -1628,7 +1674,11 @@ public class RunSimulator
     private void HealBetweenActs()
     {
         if (_runState == null) return;
-        var player = _runState.Players[0];
+        foreach (var player in _runState.Players) HealBetweenActs(player);
+    }
+
+    private void HealBetweenActs(Player player)
+    {
         if (player.Creature == null) return;
 
         var currentHp = player.Creature.CurrentHp;
@@ -1683,6 +1733,9 @@ public class RunSimulator
         if (_runState == null)
             return Error("No run in progress");
 
+        if (_seats != null)
+            return DetectSeatsDecision();
+
         WaitForEventOption();
 
         var player = _runState.Players[0];
@@ -1695,110 +1748,16 @@ public class RunSimulator
 
         // Check if there's a pending bundle selection (Scroll Boxes: pick 1 of N packs)
         if (_pendingBundles != null && _pendingBundleTcs != null && !_pendingBundleTcs.Task.IsCompleted)
-        {
-            var bundles = _pendingBundles.Select((bundle, i) => new Dictionary<string, object?>
-            {
-                ["index"] = i,
-                ["cards"] = bundle.Select(card =>
-                {
-                    var stats = new Dictionary<string, object?>();
-                    try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
-                    var bkws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
-                    return new Dictionary<string, object?>
-                    {
-                        ["name"] = _loc.Card(card.Id.Entry),
-                        ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
-                        ["type"] = card.Type.ToString(),
-                        ["rarity"] = card.Rarity.ToString(),
-                        ["description"] = _loc.Bilingual("cards", card.Id.Entry + ".description"),
-                        ["stats"] = stats.Count > 0 ? stats : null,
-                        ["keywords"] = bkws?.Count > 0 ? bkws : null,
-                    };
-                }).ToList(),
-            }).ToList();
-
-            return new Dictionary<string, object?>
-            {
-                ["type"] = "decision",
-                ["decision"] = "bundle_select",
-                ["context"] = RunContext(),
-                ["bundles"] = bundles,
-                ["player"] = PlayerSummary(player),
-            };
-        }
+            return BundleSelectState(player);
 
         // Check if there's a pending card reward from event (GetSelectedCardReward blocking)
         if (_cardSelector.HasPendingReward)
-        {
-            var rewardCards = _cardSelector.PendingRewardCards!;
-            var cards = rewardCards.Select((cr, i) =>
-            {
-                var stats = new Dictionary<string, object?>();
-                try { foreach (var dv in cr.Card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
-                var rrkws = cr.Card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
-                return new Dictionary<string, object?>
-                {
-                    ["index"] = i,
-                    ["id"] = cr.Card.Id.ToString(),
-                    ["name"] = _loc.Card(cr.Card.Id.Entry),
-                    ["cost"] = cr.Card.EnergyCost?.GetResolved() ?? 0,
-                    ["type"] = cr.Card.Type.ToString(),
-                    ["rarity"] = cr.Card.Rarity.ToString(),
-                    ["description"] = _loc.Bilingual("cards", cr.Card.Id.Entry + ".description"),
-                    ["stats"] = stats.Count > 0 ? stats : null,
-                    ["keywords"] = rrkws?.Count > 0 ? rrkws : null,
-                    ["after_upgrade"] = GetUpgradedInfo(cr.Card),
-                };
-            }).ToList();
-
-            return new Dictionary<string, object?>
-            {
-                ["type"] = "decision",
-                ["decision"] = "card_reward",
-                ["context"] = RunContext(),
-                ["cards"] = cards,
-                ["can_skip"] = true,
-                ["from_event"] = true,
-                ["player"] = PlayerSummary(_runState!.Players[0]),
-            };
-        }
+            return OfferedCardsState(player);
 
         // Check if there's a pending card selection (upgrade, remove, transform, start-of-turn powers)
         checkCardSelect:
         if (_cardSelector.HasPending && _cardSelector.PendingOptions != null)
-        {
-            var opts = _cardSelector.PendingOptions.Select((card, i) =>
-            {
-                var stats = new Dictionary<string, object?>();
-                try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
-                var selkws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
-                return new Dictionary<string, object?>
-                {
-                    ["index"] = i,
-                    ["id"] = card.Id.ToString(),
-                    ["name"] = _loc.Card(card.Id.Entry),
-                    ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
-                    ["type"] = card.Type.ToString(),
-                    ["rarity"] = card.Rarity.ToString(),
-                    ["upgraded"] = card.IsUpgraded,
-                    ["stats"] = stats.Count > 0 ? stats : null,
-                    ["description"] = _loc.Bilingual("cards", card.Id.Entry + ".description"),
-                    ["keywords"] = selkws?.Count > 0 ? selkws : null,
-                    ["after_upgrade"] = GetUpgradedInfo(card),
-                };
-            }).ToList();
-
-            return new Dictionary<string, object?>
-            {
-                ["type"] = "decision",
-                ["decision"] = "card_select",
-                ["context"] = RunContext(),
-                ["cards"] = opts,
-                ["min_select"] = _cardSelector.PendingMinSelect,
-                ["max_select"] = _cardSelector.PendingMaxSelect,
-                ["player"] = PlayerSummary(player),
-            };
-        }
+            return CardSelectState(player);
 
         // Check if there's a pending card reward
         if (_pendingCardReward != null)
@@ -1885,6 +1844,115 @@ public class RunSimulator
             ["context"] = RunContext(),
             ["room_type"] = room?.GetType().Name,
             ["message"] = "Unknown room type or state",
+        };
+    }
+
+    /// <summary>Packs of cards to choose one of (Scroll Boxes), for the seat being served.</summary>
+    private Dictionary<string, object?> BundleSelectState(Player player)
+    {
+        var bundles = _pendingBundles!.Select((bundle, i) => new Dictionary<string, object?>
+        {
+            ["index"] = i,
+            ["cards"] = bundle.Select(card =>
+            {
+                var stats = new Dictionary<string, object?>();
+                try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
+                var bkws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
+                return new Dictionary<string, object?>
+                {
+                    ["name"] = _loc.Card(card.Id.Entry),
+                    ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
+                    ["type"] = card.Type.ToString(),
+                    ["rarity"] = card.Rarity.ToString(),
+                    ["description"] = _loc.Bilingual("cards", card.Id.Entry + ".description"),
+                    ["stats"] = stats.Count > 0 ? stats : null,
+                    ["keywords"] = bkws?.Count > 0 ? bkws : null,
+                };
+            }).ToList(),
+        }).ToList();
+
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "bundle_select",
+            ["context"] = RunContext(),
+            ["bundles"] = bundles,
+            ["player"] = PlayerSummary(player),
+        };
+    }
+
+    /// <summary>The card reward the game is holding open for the seat being served (an event's, a relic's).</summary>
+    private Dictionary<string, object?> OfferedCardsState(Player player) =>
+        CardsOnOfferState(player, _cardSelector.PendingRewardCards!.Select(cr => cr.Card).ToList());
+
+    /// <summary>A card reward the game offers outside the end of a fight.</summary>
+    private Dictionary<string, object?> CardsOnOfferState(Player player, IReadOnlyList<CardModel> offered)
+    {
+        var cards = offered.Select((card, i) =>
+        {
+            var stats = new Dictionary<string, object?>();
+            try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
+            var rrkws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
+            return new Dictionary<string, object?>
+            {
+                ["index"] = i,
+                ["id"] = card.Id.ToString(),
+                ["name"] = _loc.Card(card.Id.Entry),
+                ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
+                ["type"] = card.Type.ToString(),
+                ["rarity"] = card.Rarity.ToString(),
+                ["description"] = _loc.Bilingual("cards", card.Id.Entry + ".description"),
+                ["stats"] = stats.Count > 0 ? stats : null,
+                ["keywords"] = rrkws?.Count > 0 ? rrkws : null,
+                ["after_upgrade"] = GetUpgradedInfo(card),
+            };
+        }).ToList();
+
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "card_reward",
+            ["context"] = RunContext(),
+            ["cards"] = cards,
+            ["can_skip"] = true,
+            ["from_event"] = true,
+            ["player"] = PlayerSummary(player),
+        };
+    }
+
+    /// <summary>The cards the game asks the seat being served to choose among (upgrade, remove, transform, ...).</summary>
+    private Dictionary<string, object?> CardSelectState(Player player)
+    {
+        var opts = _cardSelector.PendingOptions!.Select((card, i) =>
+        {
+            var stats = new Dictionary<string, object?>();
+            try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
+            var selkws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
+            return new Dictionary<string, object?>
+            {
+                ["index"] = i,
+                ["id"] = card.Id.ToString(),
+                ["name"] = _loc.Card(card.Id.Entry),
+                ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
+                ["type"] = card.Type.ToString(),
+                ["rarity"] = card.Rarity.ToString(),
+                ["upgraded"] = card.IsUpgraded,
+                ["stats"] = stats.Count > 0 ? stats : null,
+                ["description"] = _loc.Bilingual("cards", card.Id.Entry + ".description"),
+                ["keywords"] = selkws?.Count > 0 ? selkws : null,
+                ["after_upgrade"] = GetUpgradedInfo(card),
+            };
+        }).ToList();
+
+        return new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "card_select",
+            ["context"] = RunContext(),
+            ["cards"] = opts,
+            ["min_select"] = _cardSelector.PendingMinSelect,
+            ["max_select"] = _cardSelector.PendingMaxSelect,
+            ["player"] = PlayerSummary(player),
         };
     }
 
@@ -1978,7 +2046,7 @@ public class RunSimulator
             ["decision"] = "map_select",
             ["context"] = RunContext(),
             ["choices"] = choices,
-            ["player"] = PlayerSummary(_runState!.Players[0]),
+            ["player"] = PlayerSummary(_seat.Player),
             ["act"] = _runState.CurrentActIndex + 1,
             ["act_name"] = _loc.Act(_runState.Act?.Id.Entry ?? "OVERGROWTH"),
             ["floor"] = _runState.ActFloor,
@@ -1999,7 +2067,111 @@ public class RunSimulator
         var aliveEnemiesForTargeting = combatState?.Enemies?
             .Where(e => e != null && e.IsAlive).ToList() ?? new();
 
-        var hand = pcs?.Hand?.Cards?.Select((c, i) =>
+        var hand = HandState(player, aliveEnemiesForTargeting);
+
+        var playerCreatures = combatState?.PlayerCreatures?.ToList();
+
+        var enemies = combatState?.Enemies?
+            .Where(e => e != null && e.IsAlive)
+            .Select((e, i) =>
+            {
+                // Extract detailed intent info
+                var intents = new List<Dictionary<string, object?>>();
+                try
+                {
+                    if (e.Monster?.NextMove?.Intents != null)
+                    {
+                        foreach (var intent in e.Monster.NextMove.Intents)
+                        {
+                            var intentInfo = new Dictionary<string, object?>
+                            {
+                                ["type"] = intent.IntentType.ToString(),
+                            };
+                            // Get damage for attack intents
+                            if (intent is MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent atk && playerCreatures != null)
+                            {
+                                try
+                                {
+                                    // For multi-hit attacks, expose per-hit `damage` (matching the
+                                    // game's intent description, which pairs GetSingleDamage with
+                                    // Repeat) plus an explicit `total_damage`. Reporting the total in
+                                    // `damage` while also reporting `hits` let clients compute
+                                    // damage*hits and double-count incoming damage (#67).
+                                    var hits = atk.Repeats;
+                                    if (hits > 1)
+                                    {
+                                        intentInfo["damage"] = atk.GetSingleDamage(playerCreatures, e);
+                                        intentInfo["hits"] = hits;
+                                        intentInfo["total_damage"] = atk.GetTotalDamage(playerCreatures, e);
+                                    }
+                                    else
+                                    {
+                                        intentInfo["damage"] = atk.GetTotalDamage(playerCreatures, e);
+                                    }
+                                }
+                                catch { }
+                            }
+                            intents.Add(intentInfo);
+                        }
+                    }
+                }
+                catch { }
+
+                // Enemy powers
+                var ePowers = e.Powers?.Select(pw => new Dictionary<string, object?>
+                {
+                    ["name"] = _loc.Power(pw.Id.Entry),
+                    ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
+                    ["amount"] = pw.Amount,
+                }).ToList();
+
+                return new Dictionary<string, object?>
+                {
+                    ["index"] = i,
+                    ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
+                    ["hp"] = e.CurrentHp,
+                    ["max_hp"] = e.MaxHp,
+                    ["block"] = e.Block,
+                    ["intents"] = intents.Count > 0 ? intents : null,
+                    ["intends_attack"] = e.Monster?.IntendsToAttack ?? false,
+                    ["powers"] = ePowers?.Count > 0 ? ePowers : null,
+                };
+            }).ToList() ?? new();
+
+        // Player powers/buffs
+        var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
+        {
+            ["name"] = _loc.Power(pw.Id.Entry),
+            ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
+            ["amount"] = pw.Amount,
+        }).ToList();
+
+        var result = new Dictionary<string, object?>
+        {
+            ["type"] = "decision",
+            ["decision"] = "combat_play",
+            ["context"] = RunContext(),
+            ["round"] = combatState?.RoundNumber ?? 0,
+            ["energy"] = pcs?.Energy ?? 0,
+            ["max_energy"] = pcs?.MaxEnergy ?? 0,
+            ["hand"] = hand,
+            ["enemies"] = enemies,
+            ["player"] = PlayerSummary(player),
+            ["player_powers"] = playerPowers?.Count > 0 ? playerPowers : null,
+            ["draw_pile_count"] = pcs?.DrawPile?.Cards?.Count ?? 0,
+            ["discard_pile_count"] = pcs?.DiscardPile?.Cards?.Count ?? 0,
+        };
+
+        AddCharacterMechanics(result, player);
+
+        return result;
+    }
+
+    /// <summary>The cards in the player's hand, with their stats as they resolve right now.</summary>
+    private List<Dictionary<string, object?>> HandState(Player player, List<Creature> aliveEnemiesForTargeting)
+    {
+        var pcs = player.PlayerCombatState;
+        return pcs?.Hand?.Cards?.Select((c, i) =>
         {
             // Export the *currently resolved* stat values, not the card base: refresh the
             // DynamicVar previews (mirrors NCard.UpdateVisuals) so damage reflects Strength/Weak,
@@ -2120,100 +2292,12 @@ public class RunSimulator
                 cardInfo["damage_by_target"] = damageByTarget;
             return cardInfo;
         }).ToList() ?? new();
+    }
 
-        var playerCreatures = combatState?.PlayerCreatures?.ToList();
-
-        var enemies = combatState?.Enemies?
-            .Where(e => e != null && e.IsAlive)
-            .Select((e, i) =>
-            {
-                // Extract detailed intent info
-                var intents = new List<Dictionary<string, object?>>();
-                try
-                {
-                    if (e.Monster?.NextMove?.Intents != null)
-                    {
-                        foreach (var intent in e.Monster.NextMove.Intents)
-                        {
-                            var intentInfo = new Dictionary<string, object?>
-                            {
-                                ["type"] = intent.IntentType.ToString(),
-                            };
-                            // Get damage for attack intents
-                            if (intent is MegaCrit.Sts2.Core.MonsterMoves.Intents.AttackIntent atk && playerCreatures != null)
-                            {
-                                try
-                                {
-                                    // For multi-hit attacks, expose per-hit `damage` (matching the
-                                    // game's intent description, which pairs GetSingleDamage with
-                                    // Repeat) plus an explicit `total_damage`. Reporting the total in
-                                    // `damage` while also reporting `hits` let clients compute
-                                    // damage*hits and double-count incoming damage (#67).
-                                    var hits = atk.Repeats;
-                                    if (hits > 1)
-                                    {
-                                        intentInfo["damage"] = atk.GetSingleDamage(playerCreatures, e);
-                                        intentInfo["hits"] = hits;
-                                        intentInfo["total_damage"] = atk.GetTotalDamage(playerCreatures, e);
-                                    }
-                                    else
-                                    {
-                                        intentInfo["damage"] = atk.GetTotalDamage(playerCreatures, e);
-                                    }
-                                }
-                                catch { }
-                            }
-                            intents.Add(intentInfo);
-                        }
-                    }
-                }
-                catch { }
-
-                // Enemy powers
-                var ePowers = e.Powers?.Select(pw => new Dictionary<string, object?>
-                {
-                    ["name"] = _loc.Power(pw.Id.Entry),
-                    ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
-                    ["amount"] = pw.Amount,
-                }).ToList();
-
-                return new Dictionary<string, object?>
-                {
-                    ["index"] = i,
-                    ["name"] = _loc.Monster(e.Monster?.Id.Entry ?? "UNKNOWN"),
-                    ["hp"] = e.CurrentHp,
-                    ["max_hp"] = e.MaxHp,
-                    ["block"] = e.Block,
-                    ["intents"] = intents.Count > 0 ? intents : null,
-                    ["intends_attack"] = e.Monster?.IntendsToAttack ?? false,
-                    ["powers"] = ePowers?.Count > 0 ? ePowers : null,
-                };
-            }).ToList() ?? new();
-
-        // Player powers/buffs
-        var playerPowers = player.Creature?.Powers?.Select(pw => new Dictionary<string, object?>
-        {
-            ["name"] = _loc.Power(pw.Id.Entry),
-            ["description"] = _loc.Bilingual("powers", pw.Id.Entry + ".description"),
-            ["amount"] = pw.Amount,
-        }).ToList();
-
-        var result = new Dictionary<string, object?>
-        {
-            ["type"] = "decision",
-            ["decision"] = "combat_play",
-            ["context"] = RunContext(),
-            ["round"] = combatState?.RoundNumber ?? 0,
-            ["energy"] = pcs?.Energy ?? 0,
-            ["max_energy"] = pcs?.MaxEnergy ?? 0,
-            ["hand"] = hand,
-            ["enemies"] = enemies,
-            ["player"] = PlayerSummary(player),
-            ["player_powers"] = playerPowers?.Count > 0 ? playerPowers : null,
-            ["draw_pile_count"] = pcs?.DrawPile?.Cards?.Count ?? 0,
-            ["discard_pile_count"] = pcs?.DiscardPile?.Cards?.Count ?? 0,
-        };
-
+    /// <summary>What only some characters have in combat: orbs, stars, Osty.</summary>
+    private void AddCharacterMechanics(Dictionary<string, object?> result, Player player)
+    {
+        var pcs = player.PlayerCombatState;
         // Character-specific mechanics
         try
         {
@@ -2260,8 +2344,6 @@ public class RunSimulator
         {
             Log($"Character-specific data: {ex.Message}");
         }
-
-        return result;
     }
 
     private Dictionary<string, object?> DetectPostCombatState(Player player, CombatRoom combatRoom)
@@ -2375,8 +2457,8 @@ public class RunSimulator
             ["context"] = RunContext(),
             ["cards"] = cards,
             ["can_skip"] = _pendingCardReward.CanSkip,
-            ["gold_earned"] = _runState!.Players[0].Gold - _goldBeforeCombat,
-            ["player"] = PlayerSummary(_runState!.Players[0]),
+            ["gold_earned"] = player.Gold - _goldBeforeCombat,
+            ["player"] = PlayerSummary(player),
         };
     }
 
@@ -2429,7 +2511,13 @@ public class RunSimulator
             return MapSelectState();
         }
 
-        var options = currentOptions
+        return EventOptionsState(localEvent, _runState!.Players[0]);
+    }
+
+    /// <summary>The options the player's event shows right now.</summary>
+    private Dictionary<string, object?> EventOptionsState(EventModel localEvent, Player player)
+    {
+        var options = localEvent.CurrentOptions
             .Select((opt, i) =>
             {
                 // Try to resolve title via loc tables
@@ -2521,7 +2609,7 @@ public class RunSimulator
                 {
                     try
                     {
-                        var deck = _runState?.Players?[0]?.Deck?.Cards;
+                        var deck = player.Deck?.Cards;
                         if (deck != null && rcIdx >= 0 && rcIdx < deck.Count && deck[rcIdx] != null)
                             optVars["RandomCard"] = _loc.Card(deck[rcIdx].Id.Entry);
                     }
@@ -2562,7 +2650,7 @@ public class RunSimulator
             ["event_name"] = eventName,
             ["description"] = eventDesc,
             ["options"] = options,
-            ["player"] = PlayerSummary(_runState!.Players[0]),
+            ["player"] = PlayerSummary(player),
         };
     }
 
@@ -2579,6 +2667,12 @@ public class RunSimulator
             return MapSelectState();
         }
 
+        return RestSiteOptionsState(player, options);
+    }
+
+    /// <summary>What the player can do at the rest site.</summary>
+    private Dictionary<string, object?> RestSiteOptionsState(Player player, IReadOnlyList<RestSiteOption> options)
+    {
         var optionList = options.Select((opt, i) => new Dictionary<string, object?>
         {
             ["index"] = i,
@@ -2599,7 +2693,7 @@ public class RunSimulator
 
     private Dictionary<string, object?> ShopState(MerchantRoom merchantRoom, Player player)
     {
-        var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
+        var inv = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(player);
         if (inv == null) { ForceToMap(); return MapSelectState(); }
 
         var cards = inv.CharacterCardEntries.Concat(inv.ColorlessCardEntries)
@@ -2664,7 +2758,7 @@ public class RunSimulator
             ["is_stocked"] = e.IsStocked,
         }).ToList();
 
-        var removal = RunManager.Instance.MerchantSynchronizer.GetLocalInventory().CardRemovalEntry;
+        var removal = inv.CardRemovalEntry;
 
         return new Dictionary<string, object?>
         {
@@ -2847,6 +2941,9 @@ public class RunSimulator
             // Spinning here would time out and downstream code could mis-handle an in-flight potion use (BUG-026).
             if (_cardSelector.HasPending || _cardSelector.HasPendingReward)
                 return;
+            // The action in progress may be another player's, waiting for that player's answer.
+            if (_seats != null && _seats.Any(HasPrompt))
+                return;
 
             var executor = RunManager.Instance.ActionExecutor;
             if (executor.IsRunning)
@@ -2936,7 +3033,7 @@ public class RunSimulator
         catch { return null; }
     }
 
-    private Dictionary<string, object?> PlayerSummary(Player player)
+    private Dictionary<string, object?> DescribePlayer(Player player)
     {
         return new Dictionary<string, object?>
         {
@@ -3093,6 +3190,9 @@ public class RunSimulator
         // Event options call Godot objects (sound, screen shake, portraits) that do not exist here.
         MissingGodotObjectPatches.Install();
 
+        // Co-op: learn which rewards the game offers to players other than the local one.
+        SeatPatches.Install();
+
         // Initialize localization system (needed for events, cards, etc.)
         InitLocManager();
 
@@ -3142,15 +3242,15 @@ public class RunSimulator
         }
     }
 
-    private Player? CreatePlayer(string characterName)
+    private Player? CreatePlayer(string characterName, ulong netId)
     {
         return characterName.ToLowerInvariant() switch
         {
-            "ironclad" => Player.CreateForNewRun<Ironclad>(UnlockState.all, 1uL),
-            "silent" => Player.CreateForNewRun<Silent>(UnlockState.all, 1uL),
-            "defect" => Player.CreateForNewRun<Defect>(UnlockState.all, 1uL),
-            "regent" => Player.CreateForNewRun<Regent>(UnlockState.all, 1uL),
-            "necrobinder" => Player.CreateForNewRun<Necrobinder>(UnlockState.all, 1uL),
+            "ironclad" => Player.CreateForNewRun<Ironclad>(UnlockState.all, netId),
+            "silent" => Player.CreateForNewRun<Silent>(UnlockState.all, netId),
+            "defect" => Player.CreateForNewRun<Defect>(UnlockState.all, netId),
+            "regent" => Player.CreateForNewRun<Regent>(UnlockState.all, netId),
+            "necrobinder" => Player.CreateForNewRun<Necrobinder>(UnlockState.all, netId),
             _ => null
         };
     }
@@ -3798,11 +3898,14 @@ public class RunSimulator
             var sim = _bundleSimRef;
             if (sim != null)
             {
-                sim._pendingBundles = bundles;
-                sim._pendingBundleTcs = new TaskCompletionSource<IEnumerable<CardModel>>();
+                // The packs are for whoever the game asks: in a co-op run, not always the seat being served.
+                var seat = sim.SeatOf(player) ?? sim._seat;
+                var tcs = new TaskCompletionSource<IEnumerable<CardModel>>();
+                seat.PendingBundleTcs = tcs;
+                seat.PendingBundles = bundles;
                 Console.Error.WriteLine($"[SIM] Bundle selection pending: {bundles.Count} packs");
 
-                __result = sim._pendingBundleTcs.Task;
+                __result = tcs.Task;
                 return false;
             }
 
@@ -3937,8 +4040,9 @@ public class RunSimulator
             // Game code of this run may be parked on a player prompt, and must never resume inside
             // a later run. A thread blocked on a card reward is released with an exception and given
             // a moment to unwind. A parked card selection is cancelled below, once the run is torn down.
-            var rewardWasPending = _cardSelector.HasPendingReward;
-            _cardSelector.Abandon();
+            var seats = _seats ?? new[] { _seat };
+            var rewardWasPending = seats.Any(seat => seat.Selector.HasPendingReward);
+            foreach (var seat in seats) seat.Selector.Abandon();
             if (rewardWasPending)
             {
                 try { Task.WaitAll(_backgroundTasks.Where(t => !t.IsCompleted).ToArray(), 2000); }
@@ -3952,7 +4056,7 @@ public class RunSimulator
             // loop in the enemy turn. The game starts the next combat only after the previous
             // turn loop has ended, so a loop left parked here would stall the next run's first fight.
             // Cancelling the selection ends it the way the game ends any loop of a torn-down combat.
-            _cardSelector.CancelAbandonedSelection();
+            foreach (var seat in seats) seat.Selector.CancelAbandonedSelection();
             _syncCtx.Pump();
             _runState = null;
             _combatTurnTimedOut = false;

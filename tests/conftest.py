@@ -49,6 +49,15 @@ class Game:
         return self.send({"cmd": "start_run", "character": character,
                           "seed": seed, "ascension": ascension, "lang": lang})
 
+    def start_seats(self, characters, seed="test", ascension=0, lang="en"):
+        """Start a co-op run: one seat per character, all of them driven through this process."""
+        return self.send({"cmd": "start_run", "characters": list(characters),
+                          "seed": seed, "ascension": ascension, "lang": lang})
+
+    def decision(self, seat):
+        """What the given seat has to decide right now. Changes nothing in the run."""
+        return self.send({"cmd": "get_decision", "seat": seat})
+
     def act(self, action, **args):
         cmd = {"cmd": "action", "action": action}
         if args:

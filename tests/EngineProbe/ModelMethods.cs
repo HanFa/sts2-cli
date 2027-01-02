@@ -8,11 +8,36 @@ internal static class ModelMethods
 {
     public static object FindUnreadable(Assembly game)
     {
-        const BindingFlags declaredHere = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static
-                                          | BindingFlags.Public | BindingFlags.NonPublic;
         var models = (IEnumerable<Type>)game.GetType("MegaCrit.Sts2.Core.Models.AbstractModelSubtypes", true)!
             .GetProperty("All", BindingFlags.Static | BindingFlags.Public)!.GetValue(null)!;
+        return FindUnreadable(models);
+    }
 
+    /// <summary>The same for what a player can do at a rest site. These are not models.</summary>
+    public static object FindUnreadableRestSiteOptions(Assembly game)
+    {
+        var option = game.GetType("MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption", true)!;
+        return FindUnreadable(LoadableTypes(game).Where(type => option.IsAssignableFrom(type)));
+    }
+
+    /// <summary>
+    /// The same for the commands models are written with (CardPileCmd, CreatureCmd, ...). Some of them only
+    /// ever run with several players: giving a card to another player, for one.
+    /// </summary>
+    public static object FindUnreadableCommands(Assembly game) =>
+        FindUnreadable(LoadableTypes(game).Where(type => type.Namespace == "MegaCrit.Sts2.Core.Commands" && !type.IsNested));
+
+    // Some of the game's types are its screens, which need the real Godot and do not load here.
+    private static IEnumerable<Type> LoadableTypes(Assembly game)
+    {
+        try { return game.GetTypes(); }
+        catch (ReflectionTypeLoadException ex) { return ex.Types.Where(type => type != null)!; }
+    }
+
+    private static object FindUnreadable(IEnumerable<Type> models)
+    {
+        const BindingFlags declaredHere = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static
+                                          | BindingFlags.Public | BindingFlags.NonPublic;
         var unreadable = new SortedSet<string>();
         foreach (var type in models.SelectMany(WithBaseTypes).Distinct().SelectMany(WithNestedTypes))
         {
