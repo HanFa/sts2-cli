@@ -410,6 +410,17 @@ class TestRestSite:
         assert after["decision"] == "map_select", after
         assert of(after, "hp") == [64, 41]
 
+    def test_a_seat_may_leave_without_resting(self, resting):
+        waiting = resting.act("leave_room", seat=1)
+
+        assert waiting["decision"] == "rest_site", waiting
+        assert waiting["seats_to_act"] == [0]
+
+        after = resting.act("choose_option", seat=0, option_index=rest_option(waiting, "HEAL"))
+
+        assert after["decision"] == "map_select", after
+        assert of(after, "hp") == [64, 20]
+
     def test_a_seat_rests_only_once(self, resting):
         heal = rest_option(resting.decision(0), "HEAL")
         resting.act("choose_option", seat=0, option_index=heal)

@@ -164,3 +164,57 @@ class TestCombat:
 
         assert refused["type"] == "error"
         assert "ended its turn" in refused["message"]
+
+
+class TestAllies:
+    @pytest.fixture
+    def allies(self, game):
+        """In a fight: the Ironclad holds only Believe in You (an ally gains energy), the Silent a Block Potion."""
+        game.start_seats(PAIR, seed="two_seats")
+        game.send({"cmd": "set_player", "seat": 0, "deck": ["BELIEVE_IN_YOU"] * 6})
+        game.send({"cmd": "set_player", "seat": 1, "potions": ["BLOCK_POTION"]})
+        state = game.enter_room("combat", encounter="SHRINKER_BEETLE_WEAK")
+        assert state["decision"] == "combat_play", state
+        return game
+
+    def test_a_card_for_an_ally_is_played_on_the_other_player(self, allies):
+        before = allies.decision(0)
+        card = before["hand"][0]
+        assert (card["name"], card["target_type"]) == ("Believe in You", "AnyAlly")
+
+        after = allies.act("play_card", seat=0, card_index=0, target_seat=1)
+
+        assert after["decision"] == "combat_play", after
+        assert [p["energy"] for p in after["players"]] == [3 - card["cost"], 3 + card["stats"]["energy"]]
+        assert len(after["hand"]) == len(before["hand"]) - 1
+
+    def test_with_one_other_player_the_ally_need_not_be_named(self, allies):
+        after = allies.act("play_card", seat=0, card_index=0)
+
+        assert after["players"][1]["energy"] > 3
+
+    def test_a_card_for_an_ally_cannot_be_played_on_oneself(self, allies):
+        refused = allies.act("play_card", seat=0, card_index=0, target_seat=0)
+
+        assert refused["type"] == "error"
+        assert [p["energy"] for p in allies.decision(0)["players"]] == [3, 3]
+
+    def test_a_seat_that_does_not_exist_cannot_be_the_target(self, allies):
+        refused = allies.act("play_card", seat=0, card_index=0, target_seat=2)
+
+        assert refused["type"] == "error"
+        assert len(allies.decision(0)["hand"]) == 5
+
+    def test_a_potion_is_used_on_the_other_player(self, allies):
+        potion = allies.decision(1)["player"]["potions"][0]
+        assert potion["target_type"] == "AnyPlayer"
+
+        after = allies.act("use_potion", seat=1, potion_index=0, target_seat=0)
+
+        assert [p["block"] for p in after["players"]] == [potion["vars"]["Block"], 0]
+        assert after["players"][1]["potions"] == []
+
+    def test_a_potion_is_for_its_user_when_no_seat_is_named(self, allies):
+        after = allies.act("use_potion", seat=1, potion_index=0)
+
+        assert [p["block"] for p in after["players"]] == [0, 12]
